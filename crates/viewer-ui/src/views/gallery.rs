@@ -363,6 +363,7 @@ fn build_sectioned_grid(s: &AppState) -> El {
     let grid_child = if s.grouping == TimelineGrouping::None {
         el().key("gallery-grid")
             .w_full()
+            .h_fit()
             .virtual_grid(
                 s.visible_indices.len(),
                 (CELL_W, CELL_H),
@@ -384,6 +385,7 @@ fn build_sectioned_grid(s: &AppState) -> El {
 
         el().key("gallery-grid")
             .w_full()
+            .h_fit()
             .virtual_grid_sections(
                 grid_sections,
                 (CELL_W, CELL_H),
@@ -425,12 +427,14 @@ fn build_sectioned_grid(s: &AppState) -> El {
             )
     };
 
-    el().key("gallery-scroll")
+    col()
+        .key("gallery-scroll")
         .grow(1.0)
         .h_full()
         .min_h(0.0)
         .px(14.0)
         .py(8.0)
+        .justify_start()
         .scroll(rune::ScrollSpec::default())
         .child(grid_child)
 }
