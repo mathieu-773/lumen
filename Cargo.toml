@@ -14,7 +14,6 @@ rust-version = "1.89"
 [workspace.dependencies]
 # Pinned anomalyco/rune dev commit (keep exact same URL and rev across every Rune dependency).
 rune = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc" }
 
 # Core media, metadata, geocoding, persistence, and logging crates.
 blake3 = "1.8"

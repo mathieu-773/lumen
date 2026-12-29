@@ -1,0 +1,184 @@
+//! Side-by-side Compare Mode (2-up or 2×2 grid) for still images only.
+//! Synchronized zoom/pan/hold-`z` loupe across all panes; per-pane culling on focused pane.
+
+use rune::{El, Phase, SurfaceFit, col, el, row, text};
+use viewer_core::model::MediaKey;
+
+use crate::state::{AppState, ViewMode};
+use crate::theme;
+use crate::views::pillarbox::build_inspector;
+
+pub fn build_compare(
+    s: &AppState,
+    keys: &[MediaKey],
+    focused_pane: usize,
+    show_inspector: bool,
+) -> El {
+    let scale = s.zoom.effective_scale();
+    let (pan_x, pan_y) = s.zoom.effective_pan();
+
+    let grid = if keys.len() <= 2 {
+        let mut r = row().key("compare-2up").grow(1.0).h_full().min_h(0.0).gap(6.0).px(6.0).py(6.0);
+        for (idx, k) in keys.iter().enumerate() {
+            r = r.child(build_pane(s, idx, k, idx == focused_pane, scale, pan_x, pan_y));
+        }
+        r
+    } else {
+        let top = row()
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .gap(6.0)
+            .child(build_pane(s, 0, &keys[0], focused_pane == 0, scale, pan_x, pan_y))
+            .child(build_pane(s, 1, &keys[1], focused_pane == 1, scale, pan_x, pan_y));
+        let mut bottom = row().grow(1.0).w_full().min_h(0.0).gap(6.0);
+        if let Some(k2) = keys.get(2) {
+            bottom = bottom.child(build_pane(s, 2, k2, focused_pane == 2, scale, pan_x, pan_y));
+        }
+        if let Some(k3) = keys.get(3) {
+            bottom = bottom.child(build_pane(s, 3, k3, focused_pane == 3, scale, pan_x, pan_y));
+        }
+        col()
+            .key("compare-2x2")
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .gap(6.0)
+            .px(6.0).py(6.0)
+            .child(top)
+            .child(bottom)
+    };
+
+    let mut root = row()
+        .key("compare-root")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(theme::bg_canvas())
+        .child(grid);
+
+    if show_inspector
+        && let Some(item) = keys.get(focused_pane).and_then(|k| s.item_by_key(k))
+    {
+        root = root.child(build_inspector(s, item));
+    }
+
+    root
+}
+
+fn build_pane(
+    s: &AppState,
+    pane_idx: usize,
+    key: &MediaKey,
+    focused: bool,
+    scale: f32,
+    pan_x: f32,
+    pan_y: f32,
+) -> El {
+    let item = s.item_by_key(key);
+    let media_el = match item.and_then(|it| s.full_for(it)) {
+        Some(px) => {
+            let mut m = el()
+                .w_full()
+                .h_full()
+                .pixels_fit(px, SurfaceFit::Fit)
+                .scale(scale)
+                .offset(pan_x, pan_y);
+            if let Some(it) = item
+                && it.rotation_deg != 0
+                && !s.raw_fulls.contains_key(&it.media_key)
+            {
+                m = m.rotate((it.rotation_deg as f32).to_radians());
+            }
+            m
+        }
+        None => el()
+            .w_full()
+            .h_full()
+            .center()
+            .child(text("Loading…").font(theme::body_style()).color(theme::text_muted())),
+    };
+
+    let mut pane = el()
+        .key(format!("compare-pane-{pane_idx}"))
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .radius(6.0)
+        .clip_soft(0.0)
+        .fill(theme::bg_surface())
+        .border(
+            if focused { 2.5 } else { 1.0 },
+            if focused {
+                theme::accent()
+            } else {
+                theme::border_subtle()
+            },
+        )
+        .on_press(move |s: &mut AppState| {
+            if let ViewMode::Compare {
+                ref mut focused_pane, ..
+            } = s.view_mode
+            {
+                *focused_pane = pane_idx;
+            }
+        })
+        .on_wheel(|s: &mut AppState, ev, _tx| {
+            s.zoom.zoom_by(ev.dy);
+            true
+        })
+        .on_drag(|s: &mut AppState, drag, _tx| {
+            if drag.phase == Phase::Down && drag.clicks >= 2 {
+                s.zoom.reset();
+                return;
+            }
+            if drag.phase == Phase::Down {
+                drag.data_xy = [s.zoom.pan_x, s.zoom.pan_y];
+            } else if drag.phase == Phase::Move && s.zoom.scale > 1.01 {
+                s.zoom.pan_x = drag.data_xy[0] + drag.dx;
+                s.zoom.pan_y = drag.data_xy[1] + drag.dy;
+            }
+        })
+        .child(media_el);
+
+    if let Some(it) = item {
+        let mut meta_pill = row()
+            .gap(6.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(6.0)
+            .absolute(10.0, 10.0)
+            .items_center()
+            .fill(theme::bg_hud_pill())
+            .border(1.0, theme::border_subtle())
+            .child(
+                text(it.file_name().to_string())
+                    .font(theme::micro_style())
+                    .color(theme::text_primary()),
+            );
+        if it.rating > 0 {
+            meta_pill = meta_pill.child(
+                text("★".repeat(it.rating as usize))
+                    .font(theme::micro_style())
+                    .color(theme::star_gold()),
+            );
+        }
+        if it.is_favorite {
+            meta_pill = meta_pill.child(
+                text("♥")
+                    .font(theme::micro_style())
+                    .color(theme::heart_coral()),
+            );
+        }
+        if it.is_rejected {
+            meta_pill = meta_pill.child(
+                text("✕ REJECTED")
+                    .font(theme::micro_style())
+                    .color(theme::reject_red()),
+            );
+        }
+        pane = pane.child(meta_pill);
+    }
+
+    pane
+}
