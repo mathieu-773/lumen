@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/viewer-core",
+    "crates/viewer-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[workspace.dependencies]
+# Pinned anomalyco/rune dev commit (keep exact same URL and rev across every Rune dependency).
+rune = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc" }
+
+# Core media, metadata, geocoding, persistence, and logging crates.
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cpal = "0.18"
+directories = "6.0"
+fast_image_resize = "6.2"
+ffmpeg-next = "7.1"
+flate2 = "1.2"
+flume = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "webp", "jpeg"] }
+kamadak-exif = "0.6"
+kiddo = "6.4"
+lcms2 = "6.3"
+libc = "0.2"
+libheif-rs = { version = "3.1", default-features = false, features = ["v1_17"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tzf-rs = "2.3"
+walkdir = "2.5"
+webp = "0.3"
+zune-jpeg = "0.5"
+
+# Build deps
+cc = "1.1"
+pkg-config = "0.3"
+
+# Internal
+viewer-core = { path = "crates/viewer-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
+
+[profile.dev]
+debug = "line-tables-only"

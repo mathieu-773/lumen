@@ -1,0 +1,9 @@
+/target
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+/test_output
+/tmp
+*.snap.png
+*.tree.json
+.DS_Store
