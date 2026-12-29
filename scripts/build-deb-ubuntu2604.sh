@@ -88,7 +88,7 @@ Section: graphics
 Priority: optional
 Architecture: '"${ARCH}"'
 Installed-Size: ${INSTALLED_KB}
-Depends: ${SHLIBS}, libxkbcommon0, libwayland-client0, libxkbcommon-x11-0
+Depends: ${SHLIBS}, libvulkan1, libxkbcommon0, libwayland-client0, libxkbcommon-x11-0
 Recommends: libheif-plugin-libde265, libheif-plugin-dav1d, libheif-plugin-aomdec, mesa-vulkan-drivers, mesa-va-drivers
 Maintainer: Lumen Developers <noreply@example.com>
 Homepage: https://github.com/mathieu-773/lumen
@@ -101,7 +101,7 @@ EOF
     dpkg-deb -I "/src/dist/'"${DEB_NAME}"'"
 
     # Smoke-test installing the built .deb and running headless snapshot inside Ubuntu 26.04
-    apt-get install -y --no-install-recommends "/src/dist/'"${DEB_NAME}"'"
+    apt-get install -y "/src/dist/'"${DEB_NAME}"'"
     lumen --scene gallery-grid --size 1440x900 --scale 1 --settle --snap /tmp/verify_2604.png
     ls -lh /tmp/verify_2604.png "/src/dist/'"${DEB_NAME}"'"
   '
