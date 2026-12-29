@@ -1,0 +1,30 @@
+# Reusable Ubuntu 26.04 LTS builder image for Lumen .deb packages.
+# Pre-installs build toolchain, mold linker, and all native -dev libraries once so
+# repeated builds skip apt-get completely and stay fast and token-efficient.
+FROM ubuntu:26.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      pkg-config \
+      libclang-dev \
+      dpkg-dev \
+      ca-certificates \
+      mold \
+      libheif-dev \
+      libde265-dev \
+      libdav1d-dev \
+      libaom-dev \
+      liblcms2-dev \
+      libavcodec-dev \
+      libavformat-dev \
+      libavutil-dev \
+      libavfilter-dev \
+      libavdevice-dev \
+      libswscale-dev \
+      libswresample-dev \
+      libplacebo-dev \
+      libsqlite3-dev \
+      libasound2-dev \
+    && rm -rf /var/lib/apt/lists/*

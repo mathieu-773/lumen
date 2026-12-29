@@ -10,6 +10,10 @@ description = "Rune GPU-rendered desktop UI for Lumen"
 name = "lumen"
 path = "src/main.rs"
 
+[features]
+default = []
+tooling = ["rune/tooling", "rune/png"]
+
 [dependencies]
 chrono.workspace = true
 flume.workspace = true
