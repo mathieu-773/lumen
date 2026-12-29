@@ -71,14 +71,28 @@ pub fn probe_video_metadata(path: &Path) -> VideoMeta {
             }
         }
         if meta.camera_make.is_none() {
-            meta.camera_make = container_meta
-                .get("com.apple.quicktime.make")
-                .map(|s| s.to_string());
+            meta.camera_make = lookup_meta_ci(
+                &container_meta,
+                &[
+                    "com.apple.quicktime.make",
+                    "com.android.manufacturer",
+                    "com.xiaomi.make",
+                    "make",
+                    "manufacturer",
+                ],
+            );
         }
         if meta.camera_model.is_none() {
-            meta.camera_model = container_meta
-                .get("com.apple.quicktime.model")
-                .map(|s| s.to_string());
+            meta.camera_model = lookup_meta_ci(
+                &container_meta,
+                &[
+                    "com.apple.quicktime.model",
+                    "com.xiaomi.product.marketname",
+                    "com.xiaomi.model",
+                    "com.android.model",
+                    "model",
+                ],
+            );
         }
         if meta.gps_lat.is_none() {
             for key in ["com.apple.quicktime.location.ISO6709", "location"] {
@@ -137,8 +151,34 @@ pub fn probe_video_metadata(path: &Path) -> VideoMeta {
                 meta.fps = Some(avg.numerator() as f32 / avg.denominator() as f32);
             }
 
+            let stream_meta = stream.metadata();
+            if meta.camera_make.is_none() {
+                meta.camera_make = lookup_meta_ci(
+                    &stream_meta,
+                    &[
+                        "com.apple.quicktime.make",
+                        "com.android.manufacturer",
+                        "com.xiaomi.make",
+                        "make",
+                        "manufacturer",
+                    ],
+                );
+            }
+            if meta.camera_model.is_none() {
+                meta.camera_model = lookup_meta_ci(
+                    &stream_meta,
+                    &[
+                        "com.apple.quicktime.model",
+                        "com.xiaomi.product.marketname",
+                        "com.xiaomi.model",
+                        "com.android.model",
+                        "model",
+                    ],
+                );
+            }
+
             if meta.captured_local.is_none() {
-                if let Some(val) = stream.metadata().get("creation_time") {
+                if let Some(val) = stream_meta.get("creation_time") {
                     if let Some((dt, off)) = parse_iso8601_datetime(val) {
                         meta.captured_local = Some(dt);
                         meta.tz_offset_min = off;
@@ -160,11 +200,35 @@ pub fn probe_video_metadata(path: &Path) -> VideoMeta {
         }
     }
 
+    if meta.camera_make.is_none() || meta.camera_model.is_none() {
+        let (atom_make, atom_model) = scan_mp4_camera_atoms(path);
+        if meta.camera_make.is_none() {
+            meta.camera_make = atom_make;
+        }
+        if meta.camera_model.is_none() {
+            meta.camera_model = atom_model;
+        }
+    }
+
     if meta.hdr_transfer != HdrTransfer::DolbyVision && has_dovi_box_signature(path) {
         meta.hdr_transfer = HdrTransfer::DolbyVision;
     }
 
     meta
+}
+
+fn lookup_meta_ci(dict: &ffmpeg::DictionaryRef<'_>, keys: &[&str]) -> Option<String> {
+    for want in keys {
+        for (k, v) in dict.iter() {
+            if k.eq_ignore_ascii_case(want) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Infer base-layer transfer from `AVDOVIDecoderConfigurationRecord` bytes when FFmpeg stream
@@ -216,6 +280,144 @@ pub fn parse_iso6709(raw: &str) -> Option<(f64, f64)> {
     }
     if parts.len() >= 2 && (-90.0..=90.0).contains(&parts[0]) && (-180.0..=180.0).contains(&parts[1]) {
         Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+/// Scan the first and last 256 KiB of an MP4/MOV file for Android/Xiaomi/QuickTime camera metadata
+/// boxes (`moov`/`meta`/`udta` often sit at the tail of phone-recorded videos).
+fn scan_mp4_camera_atoms(path: &Path) -> (Option<String>, Option<String>) {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: usize = 256 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    let mut slices: Vec<Vec<u8>> = Vec::with_capacity(2);
+    let mut head = vec![0u8; len.min(CHUNK)];
+    if let Ok(n) = f.read(&mut head) {
+        head.truncate(n);
+        slices.push(head);
+    }
+    if len > CHUNK {
+        let start = len.saturating_sub(CHUNK);
+        if f.seek(SeekFrom::Start(start as u64)).is_ok() {
+            let mut tail = vec![0u8; len - start];
+            if let Ok(n) = f.read(&mut tail) {
+                tail.truncate(n);
+                slices.push(tail);
+            }
+        }
+    }
+
+    let mut make: Option<String> = None;
+    let mut model: Option<String> = None;
+    for buf in &slices {
+        if make.is_none() {
+            make = extract_mdta_value(buf, b"com.android.manufacturer")
+                .or_else(|| extract_mdta_value(buf, b"com.apple.quicktime.make"))
+                .or_else(|| extract_mdta_value(buf, b"com.xiaomi.make"))
+                .or_else(|| extract_udta_text(buf, b"\xa9mak"));
+        }
+        if model.is_none() {
+            model = extract_mdta_value(buf, b"com.xiaomi.product.marketname")
+                .or_else(|| extract_mdta_value(buf, b"com.apple.quicktime.model"))
+                .or_else(|| extract_mdta_value(buf, b"com.android.model"))
+                .or_else(|| extract_udta_text(buf, b"\xa9mod"));
+        }
+    }
+    (make, model)
+}
+
+/// Extract a printable ASCII value stored inside an ISO BMFF `mdta` `meta` atom:
+/// locates `keys` entry index (1-based) and reads the matching `ilst` item's `data` payload.
+fn extract_mdta_value(buf: &[u8], key: &[u8]) -> Option<String> {
+    let keys_pos = buf.windows(4).position(|w| w == b"keys")?;
+    if keys_pos < 4 || keys_pos + 12 > buf.len() {
+        return None;
+    }
+    let keys_size = u32::from_be_bytes(buf[keys_pos - 4..keys_pos].try_into().ok()?) as usize;
+    let keys_end = (keys_pos - 4).saturating_add(keys_size).min(buf.len());
+    let entry_count = u32::from_be_bytes(buf[keys_pos + 8..keys_pos + 12].try_into().ok()?) as usize;
+    let mut cur = keys_pos + 12;
+    let mut target_idx: Option<u32> = None;
+    for idx in 1..=entry_count {
+        if cur + 8 > keys_end {
+            break;
+        }
+        let esz = u32::from_be_bytes(buf[cur..cur + 4].try_into().ok()?) as usize;
+        if esz < 8 || cur + esz > keys_end {
+            break;
+        }
+        let name = &buf[cur + 8..cur + esz];
+        if name == key {
+            target_idx = Some(idx as u32);
+            break;
+        }
+        cur += esz;
+    }
+    let idx = target_idx?;
+    let ilst_pos = buf[keys_end..]
+        .windows(4)
+        .position(|w| w == b"ilst")
+        .map(|p| keys_end + p)?;
+    if ilst_pos < 4 {
+        return None;
+    }
+    let ilst_size = u32::from_be_bytes(buf[ilst_pos - 4..ilst_pos].try_into().ok()?) as usize;
+    let ilst_end = (ilst_pos - 4).saturating_add(ilst_size).min(buf.len());
+    let mut p = ilst_pos + 4;
+    let target_bytes = idx.to_be_bytes();
+    while p + 8 <= ilst_end {
+        let isz = u32::from_be_bytes(buf[p..p + 4].try_into().ok()?) as usize;
+        if isz < 8 || p + isz > ilst_end {
+            break;
+        }
+        if &buf[p + 4..p + 8] == &target_bytes {
+            return extract_data_box_ascii(&buf[p + 8..p + isz]);
+        }
+        p += isz;
+    }
+    None
+}
+
+fn extract_udta_text(buf: &[u8], tag: &[u8; 4]) -> Option<String> {
+    let pos = buf.windows(4).position(|w| w == tag)?;
+    if pos < 4 {
+        return None;
+    }
+    let sz = u32::from_be_bytes(buf[pos - 4..pos].try_into().ok()?) as usize;
+    let end = (pos - 4).saturating_add(sz).min(buf.len());
+    if pos + 4 >= end {
+        return None;
+    }
+    extract_data_box_ascii(&buf[pos + 4..end]).or_else(|| {
+        // Classic QuickTime `©nam`/`©mak`/`©mod`: u16 len + u16 lang + text
+        if pos + 8 <= end {
+            let slen = u16::from_be_bytes(buf[pos + 4..pos + 6].try_into().ok()?) as usize;
+            if pos + 8 + slen <= end {
+                let s = std::str::from_utf8(&buf[pos + 8..pos + 8 + slen]).ok()?.trim();
+                if !s.is_empty() && s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        None
+    })
+}
+
+fn extract_data_box_ascii(slice: &[u8]) -> Option<String> {
+    let dpos = slice.windows(4).position(|w| w == b"data")?;
+    if dpos < 4 || dpos + 12 > slice.len() {
+        return None;
+    }
+    let dsz = u32::from_be_bytes(slice[dpos - 4..dpos].try_into().ok()?) as usize;
+    let dend = (dpos - 4).saturating_add(dsz).min(slice.len());
+    let payload = &slice[dpos + 12..dend];
+    let s = std::str::from_utf8(payload).ok()?.trim().trim_end_matches('\0');
+    if !s.is_empty() && s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        Some(s.to_string())
     } else {
         None
     }

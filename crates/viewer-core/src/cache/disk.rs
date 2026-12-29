@@ -1,4 +1,4 @@
-//! Content-addressed disk LRU thumbnail cache (`$XDG_CACHE_HOME/lumen/thumbs/<prefix>/<key>.webp`).
+//! Content-addressed disk LRU thumbnail cache (`$XDG_CACHE_HOME/lumen/thumbs/v3/<prefix>/<key>.webp`).
 
 use std::fs;
 use std::io;
@@ -10,13 +10,17 @@ use walkdir::WalkDir;
 
 use crate::model::MediaKey;
 
+pub const THUMB_CACHE_VERSION: &str = "v3";
+
 pub struct DiskThumbCache {
     root_dir: PathBuf,
     cap_bytes: AtomicU64,
 }
 
 impl DiskThumbCache {
-    pub fn new(root_dir: PathBuf, cap_mb: u64) -> Self {
+    pub fn new(base_dir: PathBuf, cap_mb: u64) -> Self {
+        cleanup_legacy_cache_dirs(&base_dir);
+        let root_dir = base_dir.join(THUMB_CACHE_VERSION);
         let _ = fs::create_dir_all(&root_dir);
         Self {
             root_dir,
@@ -132,4 +136,28 @@ fn touch_mtime(path: &Path) -> io::Result<()> {
     let f = fs::File::options().write(true).open(path)?;
     f.set_modified(SystemTime::now())?;
     Ok(())
+}
+
+/// Remove legacy unversioned v1 `<2-hex>/` and v2 (400 px) cache directories while leaving `v3/`
+/// and unrelated directories untouched.
+fn cleanup_legacy_cache_dirs(base_dir: &Path) {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_v1_hex = name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_v1_hex || name == "v2" {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -419,6 +420,31 @@ impl TimelineGrouping {
     }
 }
 
+/// Gallery thumbnail layout mode: uniform fixed cells vs aspect-ratio-preserving justified rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridLayoutMode {
+    #[default]
+    Uniform,
+    Justified,
+}
+
+impl GridLayoutMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Uniform => Self::Justified,
+            Self::Justified => Self::Uniform,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Uniform => "Uniform",
+            Self::Justified => "Aspect",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CullingField {
     Rating,
@@ -449,6 +475,7 @@ pub enum KeyAction {
     RotateCcw,
     ToggleMute,
     TogglePureGrid,
+    ToggleGridLayout,
     ToggleSortOrder,
     CycleRejectFilter,
     ToggleFavoriteFilter,
@@ -456,7 +483,7 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ToggleFullscreen,
         Self::ToggleSidebars,
         Self::Compare,
@@ -467,6 +494,7 @@ impl KeyAction {
         Self::RotateCcw,
         Self::ToggleMute,
         Self::TogglePureGrid,
+        Self::ToggleGridLayout,
         Self::ToggleSortOrder,
         Self::CycleRejectFilter,
         Self::ToggleFavoriteFilter,
@@ -485,6 +513,7 @@ impl KeyAction {
             Self::RotateCcw => "Rotate 90° CCW",
             Self::ToggleMute => "Mute / unmute video",
             Self::TogglePureGrid => "Toggle pure grid / timeline",
+            Self::ToggleGridLayout => "Toggle uniform / aspect grid",
             Self::ToggleSortOrder => "Toggle oldest / newest sort",
             Self::CycleRejectFilter => "Cycle reject filter",
             Self::ToggleFavoriteFilter => "Filter favorites only",
@@ -504,6 +533,7 @@ impl KeyAction {
             Self::RotateCcw => KeyBinding::shift("r"),
             Self::ToggleMute => KeyBinding::plain("m"),
             Self::TogglePureGrid => KeyBinding::alt("g"),
+            Self::ToggleGridLayout => KeyBinding::alt("l"),
             Self::ToggleSortOrder => KeyBinding::alt("s"),
             Self::CycleRejectFilter => KeyBinding::alt("x"),
             Self::ToggleFavoriteFilter => KeyBinding::alt("f"),
@@ -583,6 +613,8 @@ pub struct AppSettings {
     pub default_include_subfolders: bool,
     pub default_grouping: TimelineGrouping,
     #[serde(default)]
+    pub default_grid_layout: GridLayoutMode,
+    #[serde(default)]
     pub default_sort_order: SortOrder,
     pub remember_maximized: bool,
     pub ram_cache_budget_mb: u64,
@@ -594,8 +626,14 @@ pub struct AppSettings {
     pub fullscreen_hud_pill: bool,
     pub log_level: String,
     pub muted: bool,
+    #[serde(default = "default_true")]
+    pub autoplay_videos: bool,
     #[serde(default)]
     pub keybindings: BTreeMap<KeyAction, KeyBinding>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl AppSettings {
@@ -624,6 +662,7 @@ impl Default for AppSettings {
         Self {
             default_include_subfolders: true,
             default_grouping: TimelineGrouping::Day,
+            default_grid_layout: GridLayoutMode::Uniform,
             default_sort_order: SortOrder::Ascending,
             remember_maximized: true,
             // Display-res viewer frames (~19 MB each) fit ~40 full-screen images in 768 MB.
@@ -635,6 +674,7 @@ impl Default for AppSettings {
             fullscreen_hud_pill: true,
             log_level: "info".to_string(),
             muted: false,
+            autoplay_videos: true,
             keybindings: BTreeMap::new(),
         }
     }
@@ -736,17 +776,33 @@ pub struct ExportSummary {
     pub written_files: Vec<PathBuf>,
 }
 
-/// Decoded RGBA8 image buffer ready for GPU upload (`rune::Pixels`).
+/// Decoded RGBA8 image buffer ready for zero-copy GPU upload (`rune::Pixels::from_shared`).
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
     pub color_space: String,
     pub from_embedded_thumb: bool,
 }
 
 impl DecodedImage {
+    pub fn from_rgba_vec(
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        color_space: impl Into<String>,
+        from_embedded_thumb: bool,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            rgba: Arc::from(rgba.into_boxed_slice()),
+            color_space: color_space.into(),
+            from_embedded_thumb,
+        }
+    }
+
     pub fn byte_len(&self) -> usize {
         self.rgba.len()
     }

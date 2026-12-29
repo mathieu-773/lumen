@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
@@ -21,6 +21,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791c
     "uber-shaders",
     "layer-effects",
     "text-full",
+    "text-edit",
+    "icons",
     "embedded-sans",
     "virtual-list",
     "retained-paint",

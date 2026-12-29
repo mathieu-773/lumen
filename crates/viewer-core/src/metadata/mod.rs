@@ -126,7 +126,7 @@ pub fn build_media_item(file: &DiscoveredFile, media_key: MediaKey) -> MediaItem
                     video_codec: vm.video_codec,
                     hdr_transfer: Some(vm.hdr_transfer),
                     base_transfer: Some(vm.base_transfer),
-                    video_rotation_deg: (vm.rotation_deg != 0).then_some(vm.rotation_deg),
+                    video_rotation_deg: Some(vm.rotation_deg),
                     ..ExifSummary::default()
                 },
                 gps_lat: vm.gps_lat,

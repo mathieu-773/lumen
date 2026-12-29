@@ -20,3 +20,11 @@ pub fn default_worker_count() -> usize {
         .unwrap_or(4);
     (cores / 4).clamp(1, 2)
 }
+
+/// Ask glibc on Linux to return freed heap arenas to the OS after large media drops.
+pub fn trim_heap_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}

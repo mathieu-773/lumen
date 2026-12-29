@@ -85,6 +85,10 @@ fn dispatch_action(s: &mut AppState, action: KeyAction, tx: &mut Tx) -> bool {
             s.modal = Modal::DateFilter;
             true
         }
+        KeyAction::ToggleGridLayout => {
+            s.toggle_grid_layout();
+            true
+        }
     }
 }
 
@@ -94,7 +98,6 @@ fn sync_nav_scroll(s: &mut AppState, tx: &mut Tx) {
     match s.view_mode {
         ViewMode::Gallery => {
             tx.scroll_into_view_in("gallery-scroll", format!("tile-{mk}"));
-            s.request_thumbnails_for_viewport();
         }
         ViewMode::Pillarbox => {
             tx.scroll_center_in("filmstrip-panel", format!("fs-{mk}"));
@@ -142,12 +145,29 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command(',') {
+        if s.modal == Modal::Shortcuts {
+            s.shortcuts_search.clear();
+        }
         s.modal = if s.modal == Modal::Settings {
             Modal::None
         } else {
             Modal::Settings
         };
         return true;
+    }
+    // Shortcuts modal with live search bar: Esc clears query first, then closes;
+    // all other keys (including `?` and letters) fall through to `text_input`.
+    if s.modal == Modal::Shortcuts {
+        if ev.key == Key::Escape {
+            if !s.shortcuts_search.text.is_empty() {
+                s.shortcuts_search.clear();
+            } else {
+                s.recording_shortcut = None;
+                s.modal = Modal::None;
+            }
+            return true;
+        }
+        return false;
     }
     if ev.is_command('z') {
         if shift {
@@ -189,6 +209,10 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     // Escape precedence: modal -> clear selection / compare select -> step back.
     if ev.key == Key::Escape {
+        if s.modal == Modal::QuickPreview {
+            s.toggle_quick_preview();
+            return true;
+        }
         if s.modal != Modal::None {
             s.recording_shortcut = None;
             s.modal = Modal::None;
@@ -211,18 +235,126 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // `?` toggles shortcuts overlay even over modals.
+    // `?` opens shortcuts overlay (when not already typing inside Shortcuts search).
     if matches!(&ev.key, Key::Text(t) if t == "?") && !ctrl_or_cmd && !alt {
         s.recording_shortcut = None;
-        s.modal = if s.modal == Modal::Shortcuts {
-            Modal::None
-        } else {
-            Modal::Shortcuts
-        };
+        s.shortcuts_search.clear();
+        s.modal = Modal::Shortcuts;
         return true;
     }
 
-    // While a modal is open, absorb remaining shortcut keys cleanly.
+    // Live Sushi-style QuickPreview overlay controls (dismiss, promote, navigate, cull).
+    if s.modal == Modal::QuickPreview {
+        // Allow customizable culling/mute/fullscreen shortcuts inside QuickPreview first.
+        if let Key::Text(t) = &ev.key {
+            let key_lower = t.to_ascii_lowercase();
+            for action in [
+                KeyAction::ToggleFullscreen,
+                KeyAction::ToggleReject,
+                KeyAction::ToggleFavorite,
+                KeyAction::RotateCw,
+                KeyAction::RotateCcw,
+                KeyAction::ToggleMute,
+            ] {
+                if s.settings
+                    .binding_for(action)
+                    .matches(&key_lower, ctrl_or_cmd, alt, shift)
+                {
+                    if action == KeyAction::ToggleFullscreen {
+                        s.modal = Modal::None;
+                        s.view_mode = ViewMode::Fullscreen {
+                            return_to: crate::state::ReturnView::Gallery,
+                        };
+                        tx.set_full_screen(true);
+                        s.request_active_media();
+                        return true;
+                    }
+                    return dispatch_action(s, action, tx);
+                }
+            }
+        }
+        if !ctrl_or_cmd && !alt {
+            match &ev.key {
+                Key::Text(t) if t == " " && !shift => {
+                    s.toggle_quick_preview();
+                    return true;
+                }
+                Key::Text(t) if t == "q" && !shift => {
+                    s.toggle_quick_preview();
+                    return true;
+                }
+                Key::Enter => {
+                    s.modal = Modal::None;
+                    s.view_mode = ViewMode::Pillarbox;
+                    s.pending_filmstrip_center = true;
+                    s.pending_filmstrip_instant = true;
+                    s.request_active_media();
+                    if let Some(it) = s.current_item() {
+                        tx.scroll_center_in_instant(
+                            "filmstrip-panel",
+                            format!("fs-{}", it.media_key.as_str()),
+                        );
+                    }
+                    return true;
+                }
+                Key::Text(t) if matches!(t.as_str(), "0" | "1" | "2" | "3" | "4" | "5") && !shift => {
+                    let rating = t.parse::<i64>().unwrap_or(0);
+                    if let Some(key) = s.active_culling_key() {
+                        s.apply_culling(&key, CullingField::Rating, rating);
+                    }
+                    return true;
+                }
+                Key::Left | Key::Up => {
+                    s.step_delta(-1);
+                    sync_nav_scroll(s, tx);
+                    return true;
+                }
+                Key::Right | Key::Down => {
+                    s.step_delta(1);
+                    sync_nav_scroll(s, tx);
+                    return true;
+                }
+                Key::Text(t) if (t == "h" || t == "k") && !shift => {
+                    s.step_delta(-1);
+                    sync_nav_scroll(s, tx);
+                    return true;
+                }
+                Key::Text(t) if (t == "l" || t == "j") && !shift => {
+                    s.step_delta(1);
+                    sync_nav_scroll(s, tx);
+                    return true;
+                }
+                Key::Home => {
+                    s.step_to(0);
+                    sync_nav_scroll(s, tx);
+                    return true;
+                }
+                Key::Text(t) if t == "g" && !shift => {
+                    s.step_to(0);
+                    sync_nav_scroll(s, tx);
+                    return true;
+                }
+                Key::End => {
+                    if !s.visible_indices.is_empty() {
+                        s.step_to(s.visible_indices.len() - 1);
+                        sync_nav_scroll(s, tx);
+                    }
+                    return true;
+                }
+                Key::Text(t) if t == "G" || (t.eq_ignore_ascii_case("g") && shift) => {
+                    if !s.visible_indices.is_empty() {
+                        s.step_to(s.visible_indices.len() - 1);
+                        sync_nav_scroll(s, tx);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        return true;
+    }
+
+    // While another modal is open, absorb remaining shortcut keys cleanly.
     if s.modal != Modal::None {
         return false;
     }
@@ -304,6 +436,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !ctrl_or_cmd && !alt {
         match &ev.key {
             Key::Tab => {
+                s.mark_keyboard_focus();
                 match &mut s.view_mode {
                     ViewMode::Gallery => {
                         s.gallery_focus = if shift {
@@ -368,7 +501,11 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Text(t) if t == " " => {
                 if matches!(s.view_mode, ViewMode::Gallery) {
-                    s.toggle_selection_at(s.active_index);
+                    if s.selection_mode || s.compare_select_mode {
+                        s.toggle_selection_at(s.active_index);
+                    } else {
+                        s.toggle_quick_preview();
+                    }
                     return true;
                 }
                 if let Some(it) = s.current_item() {

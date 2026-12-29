@@ -1,18 +1,26 @@
-//! Gallery View (default startup view): toolbar, quick filters, Compare Selection Mode banner,
-//! sectioned virtualized grid (`El::virtual_grid_sections`), right-edge date scrubber, and empty state.
+//! Gallery View (default startup view): GTK-styled icon toolbar, 2-line folder header,
+//! quick filters, Compare Selection Mode banner, Uniform & Justified (aspect-ratio) virtualized
+//! grids with stable keyed tiles, adaptive Immich/Google-Photos-style timeline scrollbar, and
+//! transient keyboard-only focus hairline.
 
 use std::borrow::Cow;
 
 use rune::{
-    El, FileDialogOptions, GridSection, GridSectionItem, SurfaceFit, Tx, col, el, row, text,
+    Color, Cursor, Drag, El, FileDialogOptions, GridSection, GridSectionItem, Phase, PointerEvent,
+    SurfaceFit, Tx, col, el, row, text,
 };
-use viewer_core::model::{MediaType, RejectFilter, TimelineGrouping};
+use viewer_core::model::{GridLayoutMode, KeyAction, MediaType, RejectFilter, TimelineGrouping};
 
-use crate::state::{AppState, GalleryFocusRegion, Modal, ViewMode};
+use crate::icons;
+use crate::state::{
+    AppState, GalleryFocusRegion, JUSTIFIED_GAP, JUSTIFIED_TARGET_H, JustifiedRow, Modal,
+    SECTION_HDR_H, ViewMode,
+};
 use crate::theme;
 
 const CELL_W: f32 = 224.0;
 const CELL_H: f32 = 178.0;
+const SCRUBBER_W: f32 = 64.0;
 
 pub fn build_gallery(s: &AppState) -> El {
     let mut root = col()
@@ -29,196 +37,309 @@ pub fn build_gallery(s: &AppState) -> El {
         root = root.child(build_compare_banner(s));
     }
 
-    // Main body: sectioned virtual grid + slim right-edge date scrubber.
     let grid_area = if s.visible_indices.is_empty() {
         build_empty_state(s)
     } else {
-        row()
-            .key("gallery-body")
+        let mut body_wrap = el()
+            .key("gallery-body-wrap")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(build_sectioned_grid(s))
-            .child(build_date_scrubber(s))
+            .child(
+                row()
+                    .key("gallery-body")
+                    .w_full()
+                    .h_full()
+                    .min_h(0.0)
+                    .child(build_grid(s))
+                    .child(build_smart_scrubber(s)),
+            );
+
+        if let Some(hfrac) = s.scrubber_hover_frac {
+            if let Some(label) = s.scrubber_label_at_frac(hfrac) {
+                let rail_h = s.scrubber_rail_h.max(200.0);
+                let pill_y = (hfrac * rail_h - 15.0).clamp(8.0, (rail_h - 38.0).max(8.0));
+                body_wrap = body_wrap.child(
+                    el().key("scrubber-tooltip-wrap")
+                        .w_full()
+                        .absolute(0.0, pill_y)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_end()
+                                .pr(SCRUBBER_W + 10.0)
+                                .child(
+                                    col()
+                                        .key("scrubber-tooltip")
+                                        .radius(7.0)
+                                        .clip_rounded(7.0)
+                                        .fill(theme::bg_hud_pill())
+                                        .border(1.0, theme::border_strong())
+                                        .child(
+                                            el().px(11.0).py(5.0).child(
+                                                text(label)
+                                                    .font(theme::small_style())
+                                                    .color(theme::text_primary()),
+                                            ),
+                                        )
+                                        .child(el().w_full().h(2.0).fill(theme::accent())),
+                                ),
+                        ),
+                );
+            }
+        }
+        body_wrap
     };
 
     root.child(grid_area)
 }
 
+fn focus_hairline(key: &'static str, active: bool, alpha: f32) -> El {
+    let show = active && alpha > 0.01;
+    el().key(key)
+        .w_full()
+        .h(2.0)
+        .fill(if show {
+            theme::border_focus_alpha(alpha)
+        } else {
+            Color::TRANSPARENT
+        })
+}
+
 fn build_toolbar(s: &AppState) -> El {
     let focused = s.gallery_focus == GalleryFocusRegion::Toolbar;
-    let folder_name = s
-        .current_folder
-        .as_ref()
-        .map(|p| {
-            p.file_name()
+    let focus_alpha = s.keyboard_focus_alpha();
+
+    let (folder_title, folder_path) = match s.current_folder.as_ref() {
+        Some(p) => {
+            let name = p
+                .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| format!("{}  ({})", n, p.display()))
-                .unwrap_or_else(|| p.display().to_string())
-        })
-        .unwrap_or_else(|| "No folder selected".to_string());
+                .map(str::to_string)
+                .unwrap_or_else(|| p.display().to_string());
+            (name, p.display().to_string())
+        }
+        None => ("No folder selected".to_string(), "Open a folder to browse media".to_string()),
+    };
 
-    let open_btn = toolbar_btn("btn-open", "Open Folder", false).on_press(|_s: &mut AppState, tx: &mut Tx| {
-        tx.open_folder(
-            FileDialogOptions::default(),
-            |s: &mut AppState, res, _| {
-                if let Ok(Some(path)) = res {
-                    s.open_folder(path);
-                }
-            },
-        );
-    });
-
-    let subfolder_btn = toolbar_btn(
-        "btn-subfolders",
-        if s.include_subfolders {
-            "Subfolders: On"
-        } else {
-            "Subfolders: Off"
+    let open_btn = toolbar_icon_btn("btn-open", &icons::FOLDER_OPEN, Some("Open"), false).on_press(
+        |s: &mut AppState, tx: &mut Tx| {
+            s.clear_keyboard_focus();
+            tx.open_folder(
+                FileDialogOptions::default(),
+                |s: &mut AppState, res, _| {
+                    if let Ok(Some(path)) = res {
+                        s.open_folder(path);
+                    }
+                },
+            );
         },
+    );
+
+    let subfolder_btn = toolbar_icon_btn(
+        "btn-subfolders",
+        &icons::FOLDER_TREE,
+        Some(if s.include_subfolders { "Sub: On" } else { "Sub: Off" }),
         s.include_subfolders,
     )
-    .on_press(|s: &mut AppState| s.toggle_subfolders());
+    .on_press(|s: &mut AppState| {
+        s.clear_keyboard_focus();
+        s.toggle_subfolders();
+    });
 
-    // Timeline grouping selector (Day / Week / Month / Year)
+    // Timeline grouping selector (Day / Week / Month / Year / Grid)
     let mut group_row = row()
         .key("grouping-selector")
         .gap(2.0)
-        .px(2.0).py(2.0)
+        .px(2.0)
+        .py(2.0)
         .radius(7.0)
         .fill(theme::bg_elevated())
         .border(1.0, theme::border_subtle());
     for g in TimelineGrouping::ALL {
         let active = s.grouping == g;
-        let btn = el()
-            .key(format!("grp-{}", g.label()))
-            .px(9.0)
-            .py(4.0)
-            .radius(5.0)
-            .fill(if active {
+        let btn = theme::interactive_surface(
+            el().key(format!("grp-{}", g.label()))
+                .px(8.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(if active {
+                    theme::bg_active()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, Color::TRANSPARENT),
+            if active {
                 theme::bg_active()
             } else {
-                rune::Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut AppState| {
-                s.set_grouping(g);
-            })
-            .child(
-                text(g.label())
-                    .font(theme::small_style())
-                    .color(if active {
-                        theme::text_primary()
-                    } else {
-                        theme::text_secondary()
-                    }),
-            );
+                theme::bg_hover()
+            },
+            theme::bg_pressed(),
+        )
+        .on_press(move |s: &mut AppState| {
+            s.clear_keyboard_focus();
+            s.set_grouping(g);
+        })
+        .child(
+            text(g.label())
+                .font(theme::small_style())
+                .color(if active {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                }),
+        );
         group_row = group_row.child(btn);
     }
 
-    let sort_btn = el()
-        .key("btn-sort-order")
-        .px(10.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(theme::bg_elevated())
-        .border(1.0, theme::border_subtle())
-        .on_press(|s: &mut AppState| s.toggle_sort_order())
-        .child(
-            text(s.sort_order.label())
-                .font(theme::small_style())
-                .color(theme::text_secondary()),
-        );
-
-    let select_btn = toolbar_btn(
-        "btn-select",
-        if s.selection_mode {
-            "Done"
+    // Uniform / Aspect (Justified) grid layout toggle
+    let is_justified = s.grid_layout == GridLayoutMode::Justified;
+    let layout_btn = toolbar_icon_btn(
+        "btn-grid-layout",
+        if is_justified {
+            &icons::GRID_JUSTIFIED
         } else {
-            "Select"
+            &icons::GRID_UNIFORM
         },
+        Some(s.grid_layout.label()),
+        is_justified,
+    )
+    .on_press(|s: &mut AppState| {
+        s.clear_keyboard_focus();
+        s.toggle_grid_layout();
+    });
+
+    let sort_icon = match s.sort_order {
+        viewer_core::model::SortOrder::Ascending => &icons::SORT_ASC,
+        viewer_core::model::SortOrder::Descending => &icons::SORT_DESC,
+    };
+    let sort_short = match s.sort_order {
+        viewer_core::model::SortOrder::Ascending => "Oldest",
+        viewer_core::model::SortOrder::Descending => "Newest",
+    };
+    let sort_btn = toolbar_icon_btn("btn-sort-order", sort_icon, Some(sort_short), false).on_press(
+        |s: &mut AppState| {
+            s.clear_keyboard_focus();
+            s.toggle_sort_order();
+        },
+    );
+
+    let select_btn = toolbar_icon_btn(
+        "btn-select",
+        &icons::CHECK_SQUARE,
+        Some(if s.selection_mode { "Done" } else { "Select" }),
         s.selection_mode,
     )
     .on_press(|s: &mut AppState| {
+        s.clear_keyboard_focus();
         s.selection_mode = !s.selection_mode;
         if !s.selection_mode {
             s.selected_keys.clear();
         }
     });
 
-    let compare_cap = s.settings.binding_for(viewer_core::model::KeyAction::Compare).keycap_parts().join("+");
-    let export_cap = s.settings.binding_for(viewer_core::model::KeyAction::Export).keycap_parts().join("+");
+    let compare_cap = s.settings.binding_for(KeyAction::Compare).keycap_parts().join("+");
+    let export_cap = s.settings.binding_for(KeyAction::Export).keycap_parts().join("+");
 
-    let compare_btn = toolbar_btn_keycap("btn-compare", "Compare", &compare_cap, s.compare_select_mode).on_press(
+    let compare_btn = toolbar_icon_keycap_btn(
+        "btn-compare",
+        &icons::COLUMNS_2,
+        "Compare",
+        &compare_cap,
+        s.compare_select_mode,
+    )
+    .on_press(|s: &mut AppState| {
+        s.clear_keyboard_focus();
+        if s.compare_select_mode {
+            s.compare_select_mode = false;
+            s.selected_keys.clear();
+        } else {
+            s.enter_compare_from_gallery();
+        }
+    });
+
+    let export_btn =
+        toolbar_icon_keycap_btn("btn-export", &icons::EXPORT_OUT, "Export", &export_cap, false)
+            .on_press(|s: &mut AppState| {
+                s.clear_keyboard_focus();
+                s.modal = Modal::Export;
+            });
+
+    let shortcuts_btn = toolbar_icon_btn("btn-shortcuts", &icons::KEYBOARD, None, false).on_press(
         |s: &mut AppState| {
-            if s.compare_select_mode {
-                s.compare_select_mode = false;
-                s.selected_keys.clear();
-            } else {
-                s.enter_compare_from_gallery();
-            }
+            s.clear_keyboard_focus();
+            s.shortcuts_search.clear();
+            s.modal = Modal::Shortcuts;
         },
     );
 
-    let export_btn = toolbar_btn_keycap("btn-export", "Export", &export_cap, false).on_press(|s: &mut AppState| {
-        s.modal = Modal::Export;
-    });
-    let shortcuts_btn = toolbar_btn("btn-shortcuts", "?", false).on_press(|s: &mut AppState| {
-        s.modal = Modal::Shortcuts;
-    });
-    let settings_btn = toolbar_btn("btn-settings", "Settings", false).on_press(|s: &mut AppState| {
-        s.modal = Modal::Settings;
-    });
+    let settings_btn = toolbar_icon_btn("btn-settings", &icons::SETTINGS, None, false).on_press(
+        |s: &mut AppState| {
+            s.clear_keyboard_focus();
+            s.modal = Modal::Settings;
+        },
+    );
 
-    row()
+    col()
         .key("gallery-toolbar")
         .w_full()
-        .h(48.0)
-        .px(14.0)
-        .gap(8.0)
-        .items_center()
         .fill(theme::bg_surface())
-        .border(
-            if focused { 1.0 } else { 0.0 },
-            if focused {
-                theme::border_focus()
-            } else {
-                theme::border_subtle()
-            },
-        )
+        .child(focus_hairline("gallery-toolbar-focus", focused, focus_alpha))
         .child(
             row()
-                .gap(8.0)
+                .w_full()
+                .h(50.0)
+                .px(12.0)
+                .gap(6.0)
                 .items_center()
                 .child(
-                    text("LUMEN")
-                        .font(theme::title_style())
-                        .color(theme::text_primary()),
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text("LUMEN")
+                                .font(theme::title_style())
+                                .color(theme::text_primary()),
+                        )
+                        .child(el().w(1.0).h(18.0).fill(theme::border_subtle())),
                 )
+                .child(open_btn)
                 .child(
-                    el().w(1.0).h(16.0).fill(theme::border_subtle()),
-                ),
+                    col()
+                        .gap(1.0)
+                        .grow(1.0)
+                        .min_w(120.0)
+                        .shrink()
+                        .px(4.0)
+                        .child(
+                            text(folder_title)
+                                .font(theme::folder_title_style())
+                                .color(theme::text_primary())
+                                .truncate(),
+                        )
+                        .child(
+                            text(folder_path)
+                                .font(theme::folder_path_style())
+                                .color(theme::text_muted())
+                                .truncate(),
+                        ),
+                )
+                .child(subfolder_btn)
+                .child(sort_btn)
+                .child(layout_btn)
+                .child(group_row)
+                .child(select_btn)
+                .child(compare_btn)
+                .child(export_btn)
+                .child(shortcuts_btn)
+                .child(settings_btn),
         )
-        .child(open_btn)
-        .child(
-            text(folder_name)
-                .font(theme::small_style())
-                .color(theme::text_secondary())
-                .truncate()
-                .shrink()
-                .grow(1.0),
-        )
-        .child(subfolder_btn)
-        .child(sort_btn)
-        .child(group_row)
-        .child(select_btn)
-        .child(compare_btn)
-        .child(export_btn)
-        .child(shortcuts_btn)
-        .child(settings_btn)
+        .child(el().w_full().h(1.0).fill(theme::border_subtle()))
 }
 
 fn build_filter_bar(s: &AppState) -> El {
     let focused = s.gallery_focus == GalleryFocusRegion::Filters;
+    let focus_alpha = s.keyboard_focus_alpha();
     let is_all = s.filter.is_all();
     let hide_rej = s.filter.reject == RejectFilter::HideRejected;
     let only_rej = s.filter.reject == RejectFilter::RejectedOnly;
@@ -230,146 +351,203 @@ fn build_filter_bar(s: &AppState) -> El {
     let date_on = s.filter.date.is_active();
 
     let count_label = if s.scanning {
-        format!("Scanning... · {} items", s.visible_indices.len())
+        format!(
+            "Scanning… · {}",
+            theme::format_thousands(s.visible_indices.len())
+        )
     } else {
-        format!("{} / {} items", s.visible_indices.len(), s.all_items.len())
+        format!(
+            "{} / {}",
+            theme::format_thousands(s.visible_indices.len()),
+            theme::format_thousands(s.all_items.len())
+        )
     };
 
-    row()
+    col()
         .key("gallery-filter-bar")
         .w_full()
-        .h(38.0)
-        .px(14.0)
-        .gap(6.0)
-        .items_center()
         .fill(theme::bg_surface())
-        .border(
-            1.0,
-            if focused {
-                theme::border_focus()
-            } else {
-                theme::border_subtle()
-            },
-        )
+        .child(focus_hairline("gallery-filter-focus", focused, focus_alpha))
         .child(
-            filter_pill("flt-all", "All", is_all).on_press(|s: &mut AppState| s.clear_filters()),
-        )
-        .child(
-            filter_pill("flt-hide-rej", "Hide Rejected", hide_rej).on_press(|s: &mut AppState| {
-                s.filter.reject = if s.filter.reject == RejectFilter::HideRejected {
-                    RejectFilter::ShowAll
-                } else {
-                    RejectFilter::HideRejected
-                };
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            }),
-        )
-        .child(
-            filter_pill("flt-only-rej", "Rejected Only", only_rej).on_press(|s: &mut AppState| {
-                s.filter.reject = if s.filter.reject == RejectFilter::RejectedOnly {
-                    RejectFilter::ShowAll
-                } else {
-                    RejectFilter::RejectedOnly
-                };
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            }),
-        )
-        .child(
-            filter_pill("flt-fav", "Favorites", favs).on_press(|s: &mut AppState| {
-                s.filter.favorites_only = !s.filter.favorites_only;
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            }),
-        )
-        .child(
-            filter_pill("flt-r3", "3+ Stars", r3).on_press(|s: &mut AppState| {
-                s.filter.min_rating = if s.filter.min_rating == Some(3) {
-                    None
-                } else {
-                    Some(3)
-                };
-                s.filter.unrated_only = false;
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            }),
-        )
-        .child(
-            filter_pill("flt-r4", "4+ Stars", r4).on_press(|s: &mut AppState| {
-                s.filter.min_rating = if s.filter.min_rating == Some(4) {
-                    None
-                } else {
-                    Some(4)
-                };
-                s.filter.unrated_only = false;
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            }),
-        )
-        .child(
-            filter_pill("flt-r5", "5 Stars", r5).on_press(|s: &mut AppState| {
-                s.filter.min_rating = if s.filter.min_rating == Some(5) {
-                    None
-                } else {
-                    Some(5)
-                };
-                s.filter.unrated_only = false;
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            }),
-        )
-        .child(
-            filter_pill("flt-unrated", "Unrated", unrated).on_press(|s: &mut AppState| {
-                s.filter.unrated_only = !s.filter.unrated_only;
-                if s.filter.unrated_only {
-                    s.filter.min_rating = None;
-                }
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            }),
-        )
-        .child(
-            el().key("flt-date")
-                .px(9.0)
-                .py(3.5)
-                .radius(12.0)
-                .fill(if date_on {
-                    theme::accent_soft()
-                } else {
-                    theme::bg_elevated()
-                })
-                .border(
-                    1.0,
-                    if date_on {
-                        theme::accent()
-                    } else {
-                        theme::border_subtle()
+            row()
+                .w_full()
+                .h(38.0)
+                .px(12.0)
+                .gap(5.0)
+                .items_center()
+                .child(filter_pill("flt-all", None, "All", is_all).on_press(
+                    |s: &mut AppState| {
+                        s.clear_keyboard_focus();
+                        s.clear_filters();
                     },
-                )
-                .on_press(|s: &mut AppState| {
-                    s.modal = Modal::DateFilter;
-                })
+                ))
                 .child(
-                    row().gap(5.0).items_center()
-                        .child(
-                            text("Date Range")
-                                .font(theme::small_style())
-                                .color(if date_on {
+                    filter_pill(
+                        "flt-hide-rej",
+                        Some(&icons::FILTER_X),
+                        "Hide Rejected",
+                        hide_rej,
+                    )
+                    .on_press(|s: &mut AppState| {
+                        s.clear_keyboard_focus();
+                        s.filter.reject = if s.filter.reject == RejectFilter::HideRejected {
+                            RejectFilter::ShowAll
+                        } else {
+                            RejectFilter::HideRejected
+                        };
+                        s.rebuild_visible_and_sections();
+                        s.request_thumbnails_for_viewport();
+                    }),
+                )
+                .child(
+                    filter_pill(
+                        "flt-only-rej",
+                        Some(&icons::X_CIRCLE),
+                        "Rejected",
+                        only_rej,
+                    )
+                    .on_press(|s: &mut AppState| {
+                        s.clear_keyboard_focus();
+                        s.filter.reject = if s.filter.reject == RejectFilter::RejectedOnly {
+                            RejectFilter::ShowAll
+                        } else {
+                            RejectFilter::RejectedOnly
+                        };
+                        s.rebuild_visible_and_sections();
+                        s.request_thumbnails_for_viewport();
+                    }),
+                )
+                .child(
+                    filter_pill("flt-fav", Some(&icons::HEART), "Favorites", favs).on_press(
+                        |s: &mut AppState| {
+                            s.clear_keyboard_focus();
+                            s.filter.favorites_only = !s.filter.favorites_only;
+                            s.rebuild_visible_and_sections();
+                            s.request_thumbnails_for_viewport();
+                        },
+                    ),
+                )
+                .child(
+                    filter_pill("flt-r3", Some(&icons::STAR), "3+", r3).on_press(
+                        |s: &mut AppState| {
+                            s.clear_keyboard_focus();
+                            s.filter.min_rating = if s.filter.min_rating == Some(3) {
+                                None
+                            } else {
+                                Some(3)
+                            };
+                            s.filter.unrated_only = false;
+                            s.rebuild_visible_and_sections();
+                            s.request_thumbnails_for_viewport();
+                        },
+                    ),
+                )
+                .child(
+                    filter_pill("flt-r4", Some(&icons::STAR), "4+", r4).on_press(
+                        |s: &mut AppState| {
+                            s.clear_keyboard_focus();
+                            s.filter.min_rating = if s.filter.min_rating == Some(4) {
+                                None
+                            } else {
+                                Some(4)
+                            };
+                            s.filter.unrated_only = false;
+                            s.rebuild_visible_and_sections();
+                            s.request_thumbnails_for_viewport();
+                        },
+                    ),
+                )
+                .child(
+                    filter_pill("flt-r5", Some(&icons::STAR), "5", r5).on_press(
+                        |s: &mut AppState| {
+                            s.clear_keyboard_focus();
+                            s.filter.min_rating = if s.filter.min_rating == Some(5) {
+                                None
+                            } else {
+                                Some(5)
+                            };
+                            s.filter.unrated_only = false;
+                            s.rebuild_visible_and_sections();
+                            s.request_thumbnails_for_viewport();
+                        },
+                    ),
+                )
+                .child(
+                    filter_pill("flt-unrated", None, "Unrated", unrated).on_press(
+                        |s: &mut AppState| {
+                            s.clear_keyboard_focus();
+                            s.filter.unrated_only = !s.filter.unrated_only;
+                            if s.filter.unrated_only {
+                                s.filter.min_rating = None;
+                            }
+                            s.rebuild_visible_and_sections();
+                            s.request_thumbnails_for_viewport();
+                        },
+                    ),
+                )
+                .child(
+                    theme::interactive_surface(
+                        el().key("flt-date")
+                            .px(9.0)
+                            .py(3.5)
+                            .radius(12.0)
+                            .fill(if date_on {
+                                theme::accent_soft()
+                            } else {
+                                theme::bg_elevated()
+                            })
+                            .border(
+                                1.0,
+                                if date_on {
+                                    theme::accent()
+                                } else {
+                                    theme::border_subtle()
+                                },
+                            ),
+                        if date_on {
+                            theme::accent_soft()
+                        } else {
+                            theme::bg_hover()
+                        },
+                        theme::bg_pressed(),
+                    )
+                    .on_press(|s: &mut AppState| {
+                        s.clear_keyboard_focus();
+                        s.modal = Modal::DateFilter;
+                    })
+                    .child(
+                        row()
+                            .gap(5.0)
+                            .items_center()
+                            .child(icons::svg(
+                                &icons::CALENDAR,
+                                12.5,
+                                if date_on {
                                     theme::text_primary()
                                 } else {
                                     theme::text_secondary()
-                                }),
-                        )
-                        .child(theme::keycap_inline("ALT+D")),
+                                },
+                            ))
+                            .child(
+                                text("Dates")
+                                    .font(theme::small_style())
+                                    .color(if date_on {
+                                        theme::text_primary()
+                                    } else {
+                                        theme::text_secondary()
+                                    }),
+                            )
+                            .child(theme::keycap_inline("ALT+D")),
+                    ),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(count_label)
+                        .font(theme::small_style())
+                        .color(theme::text_muted()),
                 ),
         )
-        .child(el().grow(1.0))
-        .child(
-            text(count_label)
-                .font(theme::small_style())
-                .color(theme::text_muted()),
-        )
+        .child(el().w_full().h(1.0).fill(theme::border_subtle()))
 }
 
 fn build_compare_banner(s: &AppState) -> El {
@@ -385,7 +563,7 @@ fn build_compare_banner(s: &AppState) -> El {
         .border(1.0, theme::accent())
         .child(
             text(format!(
-                "Compare Selection Mode — Select 2 to 4 still images ({count} / 4 selected). Videos are disabled."
+                "Compare Selection — Select 2 to 4 still images ({count} / 4 selected). Videos are disabled."
             ))
             .font(theme::body_medium_style())
             .color(theme::text_primary())
@@ -394,32 +572,91 @@ fn build_compare_banner(s: &AppState) -> El {
             .shrink(),
         )
         .child(
-            el().key("btn-compare-confirm")
-                .px(12.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(theme::accent())
-                .on_press(|s: &mut AppState| s.confirm_compare_selection())
-                .child(
-                    row().gap(6.0).items_center()
-                        .child(
-                            text("Compare")
-                                .font(theme::small_style())
-                                .color(theme::text_primary()),
-                        )
-                        .child(theme::keycap_inline("ENTER")),
-                ),
+            theme::interactive_surface(
+                el().key("btn-compare-confirm")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(theme::accent())
+                    .border(1.0, theme::accent_bright()),
+                theme::accent_hover(),
+                theme::accent_hover(),
+            )
+            .on_press(|s: &mut AppState| {
+                s.clear_keyboard_focus();
+                s.confirm_compare_selection();
+            })
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text("Compare")
+                            .font(theme::small_style())
+                            .color(theme::text_primary()),
+                    )
+                    .child(theme::keycap_inline("ENTER")),
+            ),
         )
         .child(
-            toolbar_btn_keycap("btn-compare-cancel", "Cancel", "ESC", false).on_press(|s: &mut AppState| {
-                s.compare_select_mode = false;
-                s.selected_keys.clear();
-            }),
+            toolbar_icon_keycap_btn("btn-compare-cancel", &icons::CLOSE, "Cancel", "ESC", false)
+                .on_press(|s: &mut AppState| {
+                    s.clear_keyboard_focus();
+                    s.compare_select_mode = false;
+                    s.selected_keys.clear();
+                }),
         )
 }
 
-fn build_sectioned_grid(s: &AppState) -> El {
-    let grid_child = if s.grouping == TimelineGrouping::None {
+fn build_grid(s: &AppState) -> El {
+    let grid_child = if s.grid_layout == GridLayoutMode::Justified {
+        let header_indices: Vec<usize> = s
+            .justified_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| matches!(r, JustifiedRow::Header { .. }).then_some(i))
+            .collect();
+
+        col().key("gallery-grid-justified")
+            .w_full()
+            .h_fit()
+            .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+                if rect[2] > 120.0 && (s.gallery_grid_w - rect[2]).abs() > 4.0 {
+                    s.gallery_cols = (rect[2] / CELL_W).floor().max(1.0) as usize;
+                    s.gallery_grid_w = rect[2];
+                    s.rebuild_justified_rows();
+                }
+            })
+            .virtual_rows(
+                s.justified_rows.len(),
+                JUSTIFIED_TARGET_H + JUSTIFIED_GAP,
+                |s: &AppState, row_idx: usize| match s.justified_rows.get(row_idx) {
+                    Some(JustifiedRow::Header { sec_idx, .. }) => {
+                        let k = s
+                            .sections
+                            .get(*sec_idx)
+                            .map(|d| format!("jsec-hdr-{}", d.key))
+                            .unwrap_or_else(|| format!("jsec-hdr-{sec_idx}"));
+                        Cow::Owned(k)
+                    }
+                    Some(JustifiedRow::Media { items, .. }) => {
+                        let first_key = items
+                            .first()
+                            .and_then(|(vi, _)| s.item_at_visible(*vi))
+                            .map(|it| it.media_key.as_str())
+                            .unwrap_or("empty");
+                        Cow::Owned(format!("jrow-{row_idx}-{first_key}"))
+                    }
+                    None => Cow::Owned(format!("jrow-{row_idx}")),
+                },
+                |s: &AppState, row_idx: usize| build_justified_row(s, row_idx),
+            )
+            .virtual_row_heights(|s: &AppState, i: usize| {
+                s.justified_rows.get(i).map(|r| r.height())
+            })
+            .virtual_row_heights_version(s.justified_version)
+            .virtual_sticky_headers(header_indices)
+    } else if s.grouping == TimelineGrouping::None {
         el().key("gallery-grid")
             .w_full()
             .h_fit()
@@ -442,13 +679,17 @@ fn build_sectioned_grid(s: &AppState) -> El {
                         .unwrap_or_else(|| format!("tile-{vis_idx}"));
                     Cow::Owned(k)
                 },
-                |s: &AppState, vis_idx: usize| build_tile(s, vis_idx),
+                |s: &AppState, vis_idx: usize| build_uniform_tile(s, vis_idx),
             )
     } else {
         let grid_sections: Vec<GridSection> = s
             .sections
             .iter()
-            .map(|sec| GridSection::new(sec.indices.len()).header_height(36.0).sticky())
+            .map(|sec| {
+                GridSection::new(sec.indices.len())
+                    .header_height(SECTION_HDR_H)
+                    .sticky()
+            })
             .collect();
 
         el().key("gallery-grid")
@@ -498,7 +739,7 @@ fn build_sectioned_grid(s: &AppState) -> El {
                             .and_then(|d| d.indices.get(index))
                             .copied()
                             .unwrap_or(0);
-                        build_tile(s, vis_idx)
+                        build_uniform_tile(s, vis_idx)
                     }
                 },
             )
@@ -509,7 +750,7 @@ fn build_sectioned_grid(s: &AppState) -> El {
         .grow(1.0)
         .h_full()
         .min_h(0.0)
-        .px(14.0)
+        .px(12.0)
         .py(8.0)
         .justify_start()
         .scroll(rune::ScrollSpec::default())
@@ -517,28 +758,36 @@ fn build_sectioned_grid(s: &AppState) -> El {
             if pos.viewport[1] > 100.0 {
                 s.gallery_viewport_h = pos.viewport[1];
             }
+            let mut restored_scroll = false;
             if let Some(restore_y) = s.pending_gallery_scroll {
                 let clamped = restore_y.min(pos.max[1].max(0.0));
                 if pos.max[1] > 0.0 || restore_y <= 0.5 || (pos.offset[1] - clamped).abs() <= 1.0 {
                     tx.scroll_to_instant("gallery-scroll", 0.0, clamped);
                     s.gallery_scroll_y = clamped;
                     s.pending_gallery_scroll = None;
+                    restored_scroll = true;
                 }
             } else {
                 s.gallery_scroll_y = pos.offset[1].max(0.0);
             }
-            s.request_thumbnails_for_viewport();
+            if restored_scroll
+                || (s.gallery_scroll_y - s.last_thumb_scroll_y).abs() >= 24.0
+                || s.last_thumb_req_sig.is_none()
+            {
+                s.last_thumb_scroll_y = s.gallery_scroll_y;
+                s.request_thumbnails_for_viewport();
+            }
         })
         .child(grid_child)
 }
 
 fn build_section_header(s: &AppState, sec_idx: usize) -> El {
     let Some(sec) = s.sections.get(sec_idx) else {
-        return el().h(36.0).w_full();
+        return el().h(SECTION_HDR_H).w_full();
     };
     row()
         .w_full()
-        .h(36.0)
+        .h(SECTION_HDR_H)
         .px(4.0)
         .items_center()
         .gap(10.0)
@@ -551,15 +800,68 @@ fn build_section_header(s: &AppState, sec_idx: usize) -> El {
                 .shrink(),
         )
         .child(
-            text(format!("{} items", sec.indices.len()))
+            text(format!("{} items", theme::format_thousands(sec.indices.len())))
                 .font(theme::small_style())
                 .color(theme::text_muted()),
         )
 }
 
-fn build_tile(s: &AppState, vis_idx: usize) -> El {
+fn build_justified_row(s: &AppState, row_idx: usize) -> El {
+    let Some(jrow) = s.justified_rows.get(row_idx) else {
+        return el().w_full().h(JUSTIFIED_TARGET_H);
+    };
+    match jrow {
+        JustifiedRow::Header { sec_idx, .. } => build_section_header(s, *sec_idx),
+        JustifiedRow::Media { items, height, .. } => {
+            let tile_h = (*height - JUSTIFIED_GAP).max(80.0);
+            let mut r = row()
+                .w_full()
+                .h(*height)
+                .gap(JUSTIFIED_GAP)
+                .items_start();
+            for &(vis_idx, tile_w) in items {
+                let key = s
+                    .item_at_visible(vis_idx)
+                    .map(|it| format!("tile-{}", it.media_key.as_str()))
+                    .unwrap_or_else(|| format!("jtile-{vis_idx}"));
+                r = r.child(
+                    build_tile_inner(s, vis_idx, tile_w, tile_h, tile_w, tile_h, tile_w, tile_h, 4.0)
+                        .key(key),
+                );
+            }
+            r
+        }
+    }
+}
+
+fn build_uniform_tile(s: &AppState, vis_idx: usize) -> El {
+    build_tile_inner(
+        s,
+        vis_idx,
+        CELL_W,
+        CELL_H,
+        CELL_W - 6.0,
+        CELL_H - 6.0,
+        CELL_W - 14.0,
+        CELL_H - 14.0,
+        8.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tile_inner(
+    s: &AppState,
+    vis_idx: usize,
+    outer_w: f32,
+    outer_h: f32,
+    halo_w: f32,
+    halo_h: f32,
+    card_w: f32,
+    card_h: f32,
+    radius: f32,
+) -> El {
     let Some(item) = s.item_at_visible(vis_idx) else {
-        return el().size(CELL_W, CELL_H);
+        return el().size(outer_w, outer_h);
     };
 
     let is_active = s.active_index == vis_idx;
@@ -585,10 +887,11 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
         1.0
     };
 
-    // Thumbnail visual or skeleton placeholder
+    // Stable keyed media child
     let media_el = match s.thumb_for(item) {
         Some((px, baked_rot)) => {
             let mut img = el()
+                .key("tile-media")
                 .w_full()
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fill);
@@ -599,6 +902,7 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
             img
         }
         None => el()
+            .key("tile-media")
             .w_full()
             .h_full()
             .fill(theme::bg_skeleton())
@@ -611,18 +915,20 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
     };
 
     let mut card = el()
-        .w(CELL_W - 14.0)
-        .h(CELL_H - 14.0)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .key("tile-card")
+        .w(card_w)
+        .h(card_h)
+        .radius(radius)
+        .clip_rounded(radius)
         .fill(theme::bg_elevated())
         .border(border_w, border_col)
         .opacity(if compare_disabled { 0.35 } else { 1.0 })
         .child(media_el);
 
-    // Top-left: selection checkbox (when in selection or compare-select mode)
+    // Every overlay badge carries a stable key so toggling selection mode never morphs or jumps badges.
     if show_checkbox {
         let cb = el()
+            .key("tile-checkbox")
             .size(20.0, 20.0)
             .radius(10.0)
             .absolute(8.0, 8.0)
@@ -632,7 +938,14 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
             } else {
                 theme::bg_hud_pill()
             })
-            .border(1.5, if is_selected { theme::text_primary() } else { theme::border_strong() })
+            .border(
+                1.5,
+                if is_selected {
+                    theme::text_primary()
+                } else {
+                    theme::border_strong()
+                },
+            )
             .child(
                 text(if is_selected { "✓" } else { "" })
                     .font(theme::micro_style())
@@ -641,30 +954,25 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
         card = card.child(cb);
     }
 
-    // Top-right: crisp red ✕ badge when rejected (never auto-hidden unless filtered)
     if item.is_rejected {
         card = card.child(
             row()
+                .key("tile-reject")
                 .w_full()
                 .absolute(0.0, 0.0)
                 .justify_end()
                 .px(8.0)
                 .py(8.0)
                 .child(
-                    el().size(22.0, 22.0)
-                        .radius(11.0)
+                    el().size(20.0, 20.0)
+                        .radius(10.0)
                         .center()
                         .fill(theme::reject_red())
-                        .child(
-                            text("✕")
-                                .font(theme::micro_style())
-                                .color(theme::text_primary()),
-                        ),
+                        .child(icons::svg(&icons::CLOSE, 12.0, theme::text_primary())),
                 ),
         );
     }
 
-    // Bottom-left: star rating & favorite heart
     if item.rating > 0 || item.is_favorite {
         let mut badge_row = row()
             .gap(4.0)
@@ -690,6 +998,7 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
         }
         card = card.child(
             col()
+                .key("tile-rating")
                 .w_full()
                 .h_full()
                 .absolute(0.0, 0.0)
@@ -701,7 +1010,6 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
         );
     }
 
-    // Bottom-right: video duration pill and/or non-destructive rotation badge
     if is_video || item.rotation_deg != 0 {
         let mut br = row()
             .gap(4.0)
@@ -726,6 +1034,7 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
         }
         card = card.child(
             col()
+                .key("tile-br")
                 .w_full()
                 .h_full()
                 .absolute(0.0, 0.0)
@@ -737,23 +1046,41 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
         );
     }
 
-    // Outer halo ring on active tile makes hjkl selection unmistakable over bright photos.
-    let mut cell = el()
-        .size(CELL_W, CELL_H)
+    // Always keep `cell -> halo -> card` topology identical whether active or inactive
+    // to eliminate Rune diff swaps and grey thumbnail flashes during rapid `h/j/k/l` navigation.
+    let halo = el()
+        .key("tile-halo")
+        .w(halo_w)
+        .h(halo_h)
+        .radius(radius + 3.0)
+        .fill(if is_active {
+            theme::accent_halo()
+        } else {
+            Color::TRANSPARENT
+        })
         .center()
+        .child(card);
+
+    el().size(outer_w, outer_h)
+        .center()
+        .cursor(Cursor::Pointer)
+        .control_click_presses()
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.clear_keyboard_focus();
             let mods = tx.mods();
             if s.compare_select_mode || s.selection_mode {
                 if mods.shift {
-                    s.select_range_to(click_idx_val(vis_idx));
+                    s.select_range_to(vis_idx);
                 } else {
-                    s.toggle_selection_at(click_idx_val(vis_idx));
+                    s.toggle_selection_at(vis_idx);
                 }
                 s.active_index = vis_idx;
             } else if mods.ctrl || mods.cmd {
+                s.selection_mode = true;
                 s.toggle_selection_at(vis_idx);
                 s.active_index = vis_idx;
             } else if mods.shift {
+                s.selection_mode = true;
                 s.select_range_to(vis_idx);
                 s.active_index = vis_idx;
             } else {
@@ -763,114 +1090,142 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
                 s.pending_filmstrip_instant = true;
                 s.request_active_media();
             }
+        })
+        .child(halo)
+}
+
+/// Proportional, adaptive Google-Photos / Immich-style timeline scrollbar rail.
+fn build_smart_scrubber(s: &AppState) -> El {
+    let ticks = s.build_smart_scrubber_ticks();
+    let rail_h = s.scrubber_rail_h.max(200.0);
+    let total_h = s.gallery_total_height().max(1.0);
+    let max_scroll = s.gallery_max_scroll_y();
+    let scroll_frac = if max_scroll > 0.5 {
+        (s.gallery_scroll_y / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_h = ((s.gallery_viewport_h / total_h) * rail_h).clamp(20.0, (rail_h * 0.45).max(20.0));
+    let thumb_y = (scroll_frac * (rail_h - thumb_h).max(0.0)).clamp(0.0, (rail_h - thumb_h).max(0.0));
+
+    let mut rail = el()
+        .key("date-scrubber")
+        .w(SCRUBBER_W)
+        .h_full()
+        .fill(theme::bg_surface())
+        .cursor(Cursor::Pointer)
+        .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+            if rect[3] > 60.0 && (s.scrubber_rail_h - rect[3]).abs() > 2.0 {
+                s.scrubber_rail_h = rect[3];
+            }
+        })
+        .on_hover_change(|s: &mut AppState, hovered: bool, _tx: &mut Tx| {
+            if !hovered && !s.scrubber_dragging {
+                s.scrubber_hover_frac = None;
+            }
+        })
+        .on_pointer_move_local(|s: &mut AppState, ev: PointerEvent, _tx: &mut Tx| {
+            if ev.h > 1.0 {
+                s.scrubber_hover_frac = Some((ev.y / ev.h).clamp(0.0, 1.0));
+            }
+        })
+        .on_drag(|s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+            let frac = (drag.y / drag.h.max(1.0)).clamp(0.0, 1.0);
+            match drag.phase {
+                Phase::Down => {
+                    s.clear_keyboard_focus();
+                    s.scrubber_dragging = true;
+                    s.scrubber_hover_frac = Some(frac);
+                    let y = s.scroll_y_for_scrubber_frac(frac);
+                    s.gallery_scroll_y = y;
+                    tx.scroll_to_instant("gallery-scroll", 0.0, y);
+                    s.request_thumbnails_for_viewport();
+                }
+                Phase::Move => {
+                    s.scrubber_hover_frac = Some(frac);
+                    let y = s.scroll_y_for_scrubber_frac(frac);
+                    s.gallery_scroll_y = y;
+                    tx.scroll_to_instant("gallery-scroll", 0.0, y);
+                    s.request_thumbnails_for_viewport();
+                }
+                Phase::Up => {
+                    s.scrubber_dragging = false;
+                    s.request_thumbnails_for_viewport();
+                }
+            }
         });
 
-    if is_active {
-        let halo = el()
-            .w(CELL_W - 6.0)
-            .h(CELL_H - 6.0)
-            .radius(11.0)
-            .fill(theme::accent_halo())
-            .center()
-            .child(card);
-        cell = cell.child(halo);
-    } else {
-        cell = cell.child(card);
-    }
-    cell
-}
+    // Subtle left hairline separating rail from grid.
+    rail = rail.child(
+        el().w(1.0)
+            .h_full()
+            .absolute(0.0, 0.0)
+            .fill(theme::border_subtle()),
+    );
 
-#[inline]
-fn click_idx_val(v: usize) -> usize {
-    v
-}
+    // Slim proportional track line near right edge.
+    rail = rail.child(
+        el().w(2.0)
+            .h_full()
+            .absolute(SCRUBBER_W - 6.0, 0.0)
+            .fill(theme::border_subtle()),
+    );
 
-fn build_date_scrubber(s: &AppState) -> El {
-    let mut rail = col()
-        .key("date-scrubber")
-        .w(54.0)
-        .h_full()
-        .py(10.0)
-        .gap(4.0)
-        .items_center()
-        .justify_center()
-        .fill(theme::bg_surface())
-        .border(1.0, theme::border_subtle());
-
-    let n = s.sections.len();
-    if n == 0 {
-        return rail;
-    }
-
-    // Evenly sample up to 22 date pills while always preserving first and last section.
-    let max_pills = 22usize;
-    let sampled: Vec<usize> = if n <= max_pills {
-        (0..n).collect()
-    } else {
-        (0..max_pills)
-            .map(|i| (i * (n - 1)) / (max_pills - 1))
-            .collect()
-    };
-    let active_sec = s.active_section_index().unwrap_or(0);
-
-    for sec_idx in sampled {
-        let sec = &s.sections[sec_idx];
-        let first_idx = sec.indices.first().copied().unwrap_or(0);
-        let first_tile_key = s
-            .item_at_visible(first_idx)
-            .map(|it| format!("tile-{}", it.media_key.as_str()));
-        let is_cur = sec_idx == active_sec
-            || (n > max_pills && sec_idx.abs_diff(active_sec) <= n / (max_pills * 2));
-        let short: String = sec.key.chars().skip(5).collect();
-        let dot = el()
-            .key(format!("scrub-{}", sec.key))
-            .w(44.0)
-            .h(18.0)
-            .radius(4.0)
-            .center()
-            .fill(if is_cur {
-                theme::accent()
-            } else {
-                theme::bg_elevated()
-            })
-            .border(
-                1.0,
-                if is_cur {
-                    theme::accent_bright()
-                } else {
-                    theme::border_subtle()
-                },
-            )
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.active_index = first_idx;
-                let target_y = s.section_scroll_y(sec_idx);
-                s.gallery_scroll_y = target_y;
-                tx.scroll_to_y("gallery-scroll", target_y);
-                if let Some(ref tk) = first_tile_key {
-                    tx.scroll_into_view_in("gallery-scroll", tk.clone());
-                }
-                s.request_thumbnails_for_viewport();
-            })
-            .child(
-                text(if short.is_empty() {
-                    "•".to_string()
-                } else {
-                    short
-                })
-                .font(tiny_text_style())
-                .color(if is_cur {
-                    theme::text_primary()
-                } else {
-                    theme::text_secondary()
-                }),
+    // Adaptive ticks (major year/month/week labels + minor dots).
+    for (ti, tick) in ticks.iter().enumerate() {
+        let top = (tick.frac * (rail_h - 18.0)).clamp(2.0, (rail_h - 18.0).max(2.0));
+        if tick.is_major {
+            if let Some(ref lbl) = tick.label {
+                rail = rail.child(
+                    row()
+                        .key(format!("scrub-maj-{ti}"))
+                        .w(SCRUBBER_W - 8.0)
+                        .absolute(2.0, top)
+                        .justify_end()
+                        .items_center()
+                        .gap(3.0)
+                        .child(
+                            text(lbl.clone())
+                                .font(rune::TextStyle::new(9.5, 600.0))
+                                .color(theme::text_secondary())
+                                .truncate(),
+                        )
+                        .child(el().w(4.0).h(1.5).fill(theme::border_strong())),
+                );
+            }
+        } else {
+            rail = rail.child(
+                el().key(format!("scrub-min-{ti}"))
+                    .size(3.0, 3.0)
+                    .radius(1.5)
+                    .absolute(SCRUBBER_W - 10.0, top + 6.0)
+                    .fill(theme::border_strong()),
             );
-        rail = rail.child(dot);
+        }
     }
-    rail
-}
 
-fn tiny_text_style() -> rune::TextStyle {
-    rune::TextStyle::new(9.0, 600.0)
+    // Hover hairline indicator across rail edge.
+    if let Some(hfrac) = s.scrubber_hover_frac {
+        let hy = (hfrac * (rail_h - 2.0)).clamp(0.0, (rail_h - 2.0).max(0.0));
+        rail = rail.child(
+            el().key("scrubber-hover-mark")
+                .w(12.0)
+                .h(2.0)
+                .radius(1.0)
+                .absolute(SCRUBBER_W - 14.0, hy)
+                .fill(theme::text_primary()),
+        );
+    }
+
+    // Accent current scroll position thumb.
+    rail.child(
+        el().key("scrubber-thumb")
+            .w(3.0)
+            .h(thumb_h)
+            .radius(1.5)
+            .absolute(SCRUBBER_W - 6.5, thumb_y)
+            .fill(theme::accent_bright()),
+    )
 }
 
 fn build_empty_state(s: &AppState) -> El {
@@ -895,92 +1250,170 @@ fn build_empty_state(s: &AppState) -> El {
 
     if show_clear {
         box_col = box_col.child(
-            el().key("btn-clear-filters")
-                .px(16.0)
-                .py(8.0)
-                .radius(7.0)
-                .fill(theme::accent())
-                .on_press(|s: &mut AppState| s.clear_filters())
-                .child(
-                    row().gap(6.0).items_center()
-                        .child(
-                            text("Clear Filters")
-                                .font(theme::body_medium_style())
-                                .color(theme::text_primary()),
-                        )
-                        .child(theme::keycap_inline("ALT+0")),
-                ),
+            theme::interactive_surface(
+                el().key("btn-clear-filters")
+                    .px(16.0)
+                    .py(8.0)
+                    .radius(7.0)
+                    .fill(theme::accent())
+                    .border(1.0, theme::accent_bright()),
+                theme::accent_hover(),
+                theme::accent_hover(),
+            )
+            .on_press(|s: &mut AppState| {
+                s.clear_keyboard_focus();
+                s.clear_filters();
+            })
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text("Clear Filters")
+                            .font(theme::body_medium_style())
+                            .color(theme::text_primary()),
+                    )
+                    .child(theme::keycap_inline("ALT+0")),
+            ),
         );
     }
     box_col
 }
 
-pub fn toolbar_btn(key: &'static str, label: &'static str, active: bool) -> El {
-    el().key(key)
-        .px(10.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(if active {
-            theme::bg_active()
-        } else {
-            theme::bg_elevated()
-        })
-        .border(1.0, if active { theme::accent() } else { theme::border_subtle() })
-        .child(
-            text(label)
+pub fn toolbar_icon_btn(
+    key: &'static str,
+    icon: &'static rune::Icon,
+    label: Option<&str>,
+    active: bool,
+) -> El {
+    let fg = if active {
+        theme::text_primary()
+    } else {
+        theme::text_secondary()
+    };
+    let mut inner = row().gap(5.0).items_center().child(icons::svg(icon, 14.0, fg));
+    if let Some(lbl) = label {
+        inner = inner.child(
+            text(lbl.to_string())
                 .font(theme::small_style())
-                .color(if active {
-                    theme::text_primary()
+                .color(fg),
+        );
+    }
+    theme::interactive_surface(
+        el().key(key)
+            .px(if label.is_some() { 9.0 } else { 7.0 })
+            .py(5.0)
+            .radius(6.0)
+            .fill(if active {
+                theme::bg_active()
+            } else {
+                theme::bg_elevated()
+            })
+            .border(
+                1.0,
+                if active {
+                    theme::accent()
                 } else {
-                    theme::text_secondary()
-                }),
-        )
-}
-
-fn toolbar_btn_keycap(key: &'static str, label: &'static str, cap: &str, active: bool) -> El {
-    el().key(key)
-        .px(8.0)
-        .py(4.0)
-        .radius(6.0)
-        .fill(if active {
+                    theme::border_subtle()
+                },
+            ),
+        if active {
             theme::bg_active()
         } else {
-            theme::bg_elevated()
-        })
-        .border(1.0, if active { theme::accent() } else { theme::border_subtle() })
-        .child(
-            row().gap(5.0).items_center()
-                .child(
-                    text(label)
-                        .font(theme::small_style())
-                        .color(if active {
-                            theme::text_primary()
-                        } else {
-                            theme::text_secondary()
-                        }),
-                )
-                .child(theme::keycap_inline(cap)),
-        )
+            theme::bg_hover()
+        },
+        theme::bg_pressed(),
+    )
+    .child(inner)
 }
 
-fn filter_pill(key: &'static str, label: &'static str, active: bool) -> El {
-    el().key(key)
-        .px(9.0)
-        .py(4.0)
-        .radius(12.0)
-        .fill(if active {
+fn toolbar_icon_keycap_btn(
+    key: &'static str,
+    icon: &'static rune::Icon,
+    label: &'static str,
+    cap: &str,
+    active: bool,
+) -> El {
+    let fg = if active {
+        theme::text_primary()
+    } else {
+        theme::text_secondary()
+    };
+    theme::interactive_surface(
+        el().key(key)
+            .px(8.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(if active {
+                theme::bg_active()
+            } else {
+                theme::bg_elevated()
+            })
+            .border(
+                1.0,
+                if active {
+                    theme::accent()
+                } else {
+                    theme::border_subtle()
+                },
+            ),
+        if active {
+            theme::bg_active()
+        } else {
+            theme::bg_hover()
+        },
+        theme::bg_pressed(),
+    )
+    .child(
+        row()
+            .gap(5.0)
+            .items_center()
+            .child(icons::svg(icon, 13.5, fg))
+            .child(text(label).font(theme::small_style()).color(fg))
+            .child(theme::keycap_inline(cap)),
+    )
+}
+
+fn filter_pill(
+    key: &'static str,
+    icon: Option<&'static rune::Icon>,
+    label: &'static str,
+    active: bool,
+) -> El {
+    let fg = if active {
+        theme::text_primary()
+    } else {
+        theme::text_secondary()
+    };
+    let mut inner = row().gap(4.0).items_center();
+    if let Some(ic) = icon {
+        inner = inner.child(icons::svg(ic, 12.0, fg));
+    }
+    inner = inner.child(text(label).font(theme::small_style()).color(fg));
+    theme::interactive_surface(
+        el().key(key)
+            .px(9.0)
+            .py(3.5)
+            .radius(12.0)
+            .fill(if active {
+                theme::accent_soft()
+            } else {
+                theme::bg_elevated()
+            })
+            .border(
+                1.0,
+                if active {
+                    theme::accent()
+                } else {
+                    theme::border_subtle()
+                },
+            ),
+        if active {
             theme::accent_soft()
         } else {
-            theme::bg_elevated()
-        })
-        .border(1.0, if active { theme::accent() } else { theme::border_subtle() })
-        .child(
-            text(label)
-                .font(theme::small_style())
-                .color(if active {
-                    theme::text_primary()
-                } else {
-                    theme::text_secondary()
-                }),
-        )
+            theme::bg_hover()
+        },
+        theme::bg_pressed(),
+    )
+    .child(inner)
 }

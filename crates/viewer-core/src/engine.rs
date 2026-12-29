@@ -38,8 +38,8 @@ use crate::store::export::run_export;
 use crate::store::settings::{load_settings, load_window_state, save_settings, save_window_state};
 use crate::store::undo::UndoStack;
 use crate::video::audio::AudioSink;
-use crate::video::{VideoDecoder, extract_first_keyframe};
-use crate::worker::lower_thread_priority;
+use crate::video::{VIDEO_PLAYBACK_MAX_EDGE, VideoDecoder, extract_first_keyframe_scaled};
+use crate::worker::{lower_thread_priority, trim_heap_memory};
 
 #[derive(Debug, Clone)]
 pub enum CoreCommand {
@@ -96,6 +96,7 @@ pub enum CoreCommand {
     UpdateSettings(AppSettings),
     SaveWindowState(WindowState),
     ClearThumbnailCache,
+    TrimMemory,
     RunExport(ExportRequest),
     Shutdown,
 }
@@ -178,7 +179,8 @@ struct DecodeJob {
 struct SharedQueue {
     active_frame: VecDeque<DecodeJob>,
     prefetch_frames: VecDeque<DecodeJob>,
-    high_thumbs: VecDeque<DecodeJob>,
+    cached_thumbs: VecDeque<DecodeJob>,
+    uncached_thumbs: VecDeque<DecodeJob>,
     in_flight_thumbs: HashSet<MediaKey>,
     in_flight_full: HashSet<(MediaKey, u16, bool)>,
     wanted_active: Option<(MediaKey, u16, bool)>,
@@ -212,7 +214,8 @@ impl CoreEngine {
         let queue = Arc::new(Mutex::new(SharedQueue {
             active_frame: VecDeque::new(),
             prefetch_frames: VecDeque::new(),
-            high_thumbs: VecDeque::new(),
+            cached_thumbs: VecDeque::new(),
+            uncached_thumbs: VecDeque::new(),
             in_flight_thumbs: HashSet::new(),
             in_flight_full: HashSet::new(),
             wanted_active: None,
@@ -258,15 +261,41 @@ impl CoreEngine {
                 let audio = AudioSink::try_new(initial_muted);
                 let mut active: Option<(MediaKey, VideoDecoder, bool)> = None;
                 let mut last_pts_ms: u64 = 0;
-                let mut next_deadline: Option<Instant> = None;
+                let mut play_wall_origin: Option<Instant> = None;
+                let mut play_pts_origin_ms: u64 = 0;
+                let mut frames_shown: u64 = 0;
+                let mut frames_dropped: u64 = 0;
+                let mut total_frame_ms: u64 = 0;
+                let mut out_dims: (u32, u32) = (0, 0);
+                let mut used_vaapi = false;
+
+                let log_playback_summary =
+                    |reason: &str, shown: u64, dropped: u64, total_ms: u64, dims: (u32, u32), vaapi: bool| {
+                        if shown > 0 {
+                            tracing::info!(
+                                reason,
+                                frames_shown = shown,
+                                frames_dropped = dropped,
+                                avg_frame_ms = (total_ms / shown),
+                                out_w = dims.0,
+                                out_h = dims.1,
+                                used_vaapi = vaapi,
+                                "video playback summary"
+                            );
+                        }
+                    };
 
                 loop {
                     let playing = active.as_ref().map(|(_, _, p)| *p).unwrap_or(false);
                     let msg_opt = if playing {
-                        let timeout = next_deadline
-                            .map(|d| d.saturating_duration_since(Instant::now()))
-                            .unwrap_or_else(|| Duration::from_millis(4))
-                            .min(Duration::from_millis(33));
+                        let timeout = play_wall_origin
+                            .map(|orig| {
+                                let target_pts =
+                                    play_pts_origin_ms.saturating_add(orig.elapsed().as_millis() as u64);
+                                let wait_ms = last_pts_ms.saturating_sub(target_pts).min(33);
+                                Duration::from_millis(wait_ms.max(1))
+                            })
+                            .unwrap_or_else(|| Duration::from_millis(4));
                         vid_rx.recv_timeout(timeout).ok()
                     } else {
                         match vid_rx.recv() {
@@ -292,13 +321,34 @@ impl CoreEngine {
                                 path,
                                 autoplay,
                             } => {
+                                log_playback_summary(
+                                    "switch",
+                                    frames_shown,
+                                    frames_dropped,
+                                    total_frame_ms,
+                                    out_dims,
+                                    used_vaapi,
+                                );
+                                frames_shown = 0;
+                                frames_dropped = 0;
+                                total_frame_ms = 0;
+                                out_dims = (0, 0);
+                                used_vaapi = false;
                                 audio.clear();
-                                next_deadline = None;
-                                match VideoDecoder::open(&path) {
+                                play_wall_origin = None;
+                                match VideoDecoder::open_for_playback(
+                                    &path,
+                                    audio.sample_rate(),
+                                    audio.channels(),
+                                ) {
                                     Ok(mut dec) => {
                                         let duration_ms = dec.duration_ms();
-                                        if let Ok(Some(frame)) = dec.next_frame() {
+                                        used_vaapi = dec.used_vaapi();
+                                        if let Ok(Some((frame, _))) =
+                                            dec.next_frame_paced(None, 0, None)
+                                        {
                                             last_pts_ms = frame.pts_ms;
+                                            out_dims = (frame.image.width, frame.image.height);
                                             vid_emit(CoreEvent::VideoFrame {
                                                 key: key.clone(),
                                                 image: Arc::new(frame.image),
@@ -306,10 +356,13 @@ impl CoreEngine {
                                                 duration_ms,
                                                 playing: autoplay,
                                             });
+                                        } else {
+                                            last_pts_ms = 0;
                                         }
                                         audio.set_playing(autoplay);
                                         if autoplay {
-                                            next_deadline = Some(Instant::now());
+                                            play_wall_origin = Some(Instant::now());
+                                            play_pts_origin_ms = last_pts_ms;
                                         }
                                         active = Some((key, dec, autoplay));
                                     }
@@ -325,9 +378,27 @@ impl CoreEngine {
                             }
                             VideoMsg::SetPlaying(p) => {
                                 if let Some((_, _, ref mut is_playing)) = active {
+                                    if !p && *is_playing {
+                                        log_playback_summary(
+                                            "pause",
+                                            frames_shown,
+                                            frames_dropped,
+                                            total_frame_ms,
+                                            out_dims,
+                                            used_vaapi,
+                                        );
+                                        frames_shown = 0;
+                                        frames_dropped = 0;
+                                        total_frame_ms = 0;
+                                    }
                                     *is_playing = p;
                                     audio.set_playing(p);
-                                    next_deadline = p.then(Instant::now);
+                                    if p {
+                                        play_wall_origin = Some(Instant::now());
+                                        play_pts_origin_ms = last_pts_ms;
+                                    } else {
+                                        play_wall_origin = None;
+                                    }
                                 }
                             }
                             VideoMsg::Seek { target_ms, throttle } => {
@@ -337,10 +408,24 @@ impl CoreEngine {
                                 audio.set_muted(m);
                             }
                             VideoMsg::Close => {
+                                log_playback_summary(
+                                    "close",
+                                    frames_shown,
+                                    frames_dropped,
+                                    total_frame_ms,
+                                    out_dims,
+                                    used_vaapi,
+                                );
+                                frames_shown = 0;
+                                frames_dropped = 0;
+                                total_frame_ms = 0;
+                                out_dims = (0, 0);
+                                used_vaapi = false;
                                 active = None;
-                                next_deadline = None;
+                                play_wall_origin = None;
                                 audio.set_playing(false);
                                 audio.clear();
+                                trim_heap_memory();
                             }
                             VideoMsg::Shutdown => {
                                 should_exit = true;
@@ -356,9 +441,12 @@ impl CoreEngine {
 
                     if let Some((target_ms, throttle)) = latest_seek {
                         if let Some((ref key, ref mut dec, is_playing)) = active {
+                            audio.clear();
                             if let Ok(Some(frame)) = dec.seek_keyframe(target_ms, throttle) {
                                 last_pts_ms = frame.pts_ms;
-                                next_deadline = is_playing.then(Instant::now);
+                                out_dims = (frame.image.width, frame.image.height);
+                                play_wall_origin = is_playing.then(Instant::now);
+                                play_pts_origin_ms = frame.pts_ms;
                                 vid_emit(CoreEvent::VideoFrame {
                                     key: key.clone(),
                                     image: Arc::new(frame.image),
@@ -370,18 +458,29 @@ impl CoreEngine {
                         }
                     } else if let Some((ref key, ref mut dec, ref mut is_playing)) = active {
                         if *is_playing {
-                            let now = Instant::now();
-                            if next_deadline.map(|d| now < d).unwrap_or(false) {
+                            let origin = *play_wall_origin.get_or_insert_with(|| {
+                                play_pts_origin_ms = last_pts_ms;
+                                Instant::now()
+                            });
+                            let target_pts_ms = play_pts_origin_ms
+                                .saturating_add(origin.elapsed().as_millis() as u64);
+                            if last_pts_ms > target_pts_ms.saturating_add(4) {
                                 continue;
                             }
-                            match dec.next_frame() {
-                                Ok(Some(frame)) => {
-                                    let delta_ms =
-                                        frame.pts_ms.saturating_sub(last_pts_ms).clamp(8, 100);
+                            let drop_before = if target_pts_ms > 40 {
+                                Some(target_pts_ms - 40)
+                            } else {
+                                None
+                            };
+                            let step_start = Instant::now();
+                            match dec.next_frame_paced(drop_before, 6, Some(&audio)) {
+                                Ok(Some((frame, dropped))) => {
+                                    total_frame_ms =
+                                        total_frame_ms.saturating_add(step_start.elapsed().as_millis() as u64);
+                                    frames_shown = frames_shown.saturating_add(1);
+                                    frames_dropped = frames_dropped.saturating_add(dropped as u64);
                                     last_pts_ms = frame.pts_ms;
-                                    let base = next_deadline.unwrap_or(now);
-                                    let next = base + Duration::from_millis(delta_ms);
-                                    next_deadline = Some(if next < now { now } else { next });
+                                    out_dims = (frame.image.width, frame.image.height);
                                     vid_emit(CoreEvent::VideoFrame {
                                         key: key.clone(),
                                         image: Arc::new(frame.image),
@@ -391,13 +490,26 @@ impl CoreEngine {
                                     });
                                 }
                                 Ok(None) | Err(_) => {
+                                    log_playback_summary(
+                                        "eof",
+                                        frames_shown,
+                                        frames_dropped,
+                                        total_frame_ms,
+                                        out_dims,
+                                        used_vaapi,
+                                    );
+                                    frames_shown = 0;
+                                    frames_dropped = 0;
+                                    total_frame_ms = 0;
                                     *is_playing = false;
-                                    next_deadline = None;
+                                    play_wall_origin = None;
                                     audio.set_playing(false);
+                                    audio.clear();
                                     if let Some(frame) =
                                         dec.seek_keyframe(0, false).ok().flatten()
                                     {
                                         last_pts_ms = 0;
+                                        play_pts_origin_ms = 0;
                                         vid_emit(CoreEvent::VideoFrame {
                                             key: key.clone(),
                                             image: Arc::new(frame.image),
@@ -418,7 +530,8 @@ impl CoreEngine {
         // Spawn decode worker pool with strict priority:
         //   1. active_frame (foreground viewer image / 1:1 loupe)
         //   2. prefetch_frames (adjacent display-res frames)
-        //   3. high_thumbs (visible viewport thumbnails + ahead)
+        //   3. cached_thumbs (disk-cached WebP hits, < 1 ms)
+        //   4. uncached_thumbs (cold thumbnail decodes)
         for idx in 0..worker_count {
             let q = Arc::clone(&queue);
             let cv = Arc::clone(&condvar);
@@ -444,7 +557,10 @@ impl CoreEngine {
                                 if let Some(j) = guard.prefetch_frames.pop_front() {
                                     break j;
                                 }
-                                if let Some(j) = guard.high_thumbs.pop_front() {
+                                if let Some(j) = guard.cached_thumbs.pop_front() {
+                                    break j;
+                                }
+                                if let Some(j) = guard.uncached_thumbs.pop_front() {
                                     break j;
                                 }
                                 guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
@@ -618,10 +734,22 @@ impl CoreEngine {
                                     let mut to_ingest: Vec<DiscoveredFile> = Vec::new();
                                     for f in files {
                                         if let Some(existing) = cached_by_path.get(&f.path) {
-                                            // Skip hashing & EXIF completely when size matches AND dims exist!
+                                            // Re-probe legacy 0.1.0 video rows missing rotation/transfer metadata once.
+                                            let video_needs_reprobe =
+                                                existing.media_type == MediaType::Video
+                                                    && (existing
+                                                        .exif_summary
+                                                        .video_rotation_deg
+                                                        .is_none()
+                                                        || existing
+                                                            .exif_summary
+                                                            .base_transfer
+                                                            .is_none());
+                                            // Skip hashing & EXIF completely when size matches, dims exist, and video metadata is current.
                                             if existing.file_size == f.file_size
                                                 && existing.width.is_some()
                                                 && existing.height.is_some()
+                                                && !video_needs_reprobe
                                             {
                                                 continue;
                                             }
@@ -678,25 +806,74 @@ impl CoreEngine {
                             let _ = store.upsert_folder(&path, include_subfolders);
                         }
                         CoreCommand::RequestThumbnails { items } => {
+                            const MAX_QUEUED_THUMBS: usize = 240;
                             let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
-                            // Drain cancelled queued thumbs so their keys are removed from in_flight_thumbs.
-                            while let Some(old) = q.high_thumbs.pop_front() {
-                                q.in_flight_thumbs.remove(&old.key);
+                            // Collect existing queued jobs instead of blindly cancelling them mid-scroll.
+                            let mut prev_cached: Vec<DecodeJob> =
+                                q.cached_thumbs.drain(..).collect();
+                            let mut prev_uncached: Vec<DecodeJob> =
+                                q.uncached_thumbs.drain(..).collect();
+                            let mut prev_keys: HashSet<MediaKey> = HashSet::with_capacity(
+                                prev_cached.len() + prev_uncached.len(),
+                            );
+                            for j in prev_cached.iter().chain(prev_uncached.iter()) {
+                                prev_keys.insert(j.key.clone());
                             }
-                            let mut seen = HashSet::new();
+
+                            let mut placed: HashSet<MediaKey> = HashSet::new();
+                            let mut new_cached: VecDeque<DecodeJob> = VecDeque::new();
+                            let mut new_uncached: VecDeque<DecodeJob> = VecDeque::new();
+
                             for (key, path, media_type) in items {
-                                if !seen.insert(key.clone()) || q.in_flight_thumbs.contains(&key) {
+                                if !placed.insert(key.clone()) {
+                                    continue;
+                                }
+                                let already_running = q.in_flight_thumbs.contains(&key)
+                                    && !prev_keys.contains(&key);
+                                if already_running {
                                     continue;
                                 }
                                 q.in_flight_thumbs.insert(key.clone());
-                                q.high_thumbs.push_back(DecodeJob {
+                                let job = DecodeJob {
                                     generation: 0,
                                     kind: JobKind::Thumb,
-                                    key,
+                                    key: key.clone(),
                                     path,
                                     media_type,
-                                });
+                                };
+                                if coord_dc.contains(&key) {
+                                    new_cached.push_back(job);
+                                } else {
+                                    new_uncached.push_back(job);
+                                }
                             }
+
+                            // Keep previously queued items behind the new viewport window up to soft cap.
+                            for job in prev_cached.drain(..) {
+                                if new_cached.len() + new_uncached.len() >= MAX_QUEUED_THUMBS {
+                                    if !placed.contains(&job.key) {
+                                        q.in_flight_thumbs.remove(&job.key);
+                                    }
+                                    continue;
+                                }
+                                if placed.insert(job.key.clone()) {
+                                    new_cached.push_back(job);
+                                }
+                            }
+                            for job in prev_uncached.drain(..) {
+                                if new_cached.len() + new_uncached.len() >= MAX_QUEUED_THUMBS {
+                                    if !placed.contains(&job.key) {
+                                        q.in_flight_thumbs.remove(&job.key);
+                                    }
+                                    continue;
+                                }
+                                if placed.insert(job.key.clone()) {
+                                    new_uncached.push_back(job);
+                                }
+                            }
+
+                            q.cached_thumbs = new_cached;
+                            q.uncached_thumbs = new_uncached;
                             coord_cv.notify_all();
                         }
                         CoreCommand::RequestFullFrame {
@@ -915,9 +1092,19 @@ impl CoreEngine {
                             let _ = save_window_state(&coord_paths.window_state_path(), &ws);
                         }
                         CoreCommand::ClearThumbnailCache => {
+                            {
+                                let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
+                                while let Some(old) = q.cached_thumbs.pop_front() {
+                                    q.in_flight_thumbs.remove(&old.key);
+                                }
+                                while let Some(old) = q.uncached_thumbs.pop_front() {
+                                    q.in_flight_thumbs.remove(&old.key);
+                                }
+                            }
                             let before = coord_dc.total_bytes();
                             match coord_dc.clear_all() {
                                 Ok(()) => {
+                                    trim_heap_memory();
                                     coord_emit(CoreEvent::CacheCleared { freed_bytes: before });
                                     coord_emit(CoreEvent::Toast("Thumbnail cache cleared".into()));
                                 }
@@ -925,6 +1112,9 @@ impl CoreEngine {
                                     "Failed to clear cache: {e}"
                                 ))),
                             }
+                        }
+                        CoreCommand::TrimMemory => {
+                            trim_heap_memory();
                         }
                         CoreCommand::RunExport(mut req) => {
                             if req.base_folder.is_none() {
@@ -1058,14 +1248,18 @@ fn handle_full_job(
             cache.get(&cache_key)
         };
         if let Some(img) = cached {
-            emit(CoreEvent::FullFrameReady {
-                key,
-                rotation_deg,
-                is_native_1to1: false,
-                image: img,
-            });
             let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
+            let should_emit = !is_prefetch || guard.wanted_active.as_ref() == Some(&flight_key);
             guard.in_flight_full.remove(&flight_key);
+            drop(guard);
+            if should_emit {
+                emit(CoreEvent::FullFrameReady {
+                    key,
+                    rotation_deg,
+                    is_native_1to1: false,
+                    image: img,
+                });
+            }
             return;
         }
     }
@@ -1078,7 +1272,8 @@ fn handle_full_job(
     let decoded_res = match media_type {
         MediaType::Image => decode_image_scaled(&path, max_edge, exif_orientation, rotation_deg)
             .map_err(|e| e.to_string()),
-        MediaType::Video => extract_first_keyframe(&path).map_err(|e| e.to_string()),
+        MediaType::Video => extract_first_keyframe_scaled(&path, VIDEO_PLAYBACK_MAX_EDGE)
+            .map_err(|e| e.to_string()),
     };
 
     match decoded_res {
@@ -1099,12 +1294,20 @@ fn handle_full_job(
                     emit(CoreEvent::FrameEvicted(MediaKey(base.to_string())));
                 }
             }
-            emit(CoreEvent::FullFrameReady {
-                key,
-                rotation_deg,
-                is_native_1to1: native_1to1,
-                image: arc_img,
-            });
+            let should_emit = if !is_prefetch {
+                true
+            } else {
+                let guard = q.lock().unwrap_or_else(|p| p.into_inner());
+                guard.wanted_active.as_ref() == Some(&flight_key)
+            };
+            if should_emit {
+                emit(CoreEvent::FullFrameReady {
+                    key,
+                    rotation_deg,
+                    is_native_1to1: native_1to1,
+                    image: arc_img,
+                });
+            }
         }
         Err(err) => {
             emit(CoreEvent::Error(format!(

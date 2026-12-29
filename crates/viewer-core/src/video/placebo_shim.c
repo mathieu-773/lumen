@@ -196,6 +196,8 @@ int lumen_pl_tonemap_rgba8(
  * base_transfer: 0 = SDR (BT.709), 1 = PQ (HDR10), 2 = HLG (BT.2020 / DV P8.4)
  * full_range: 0 = TV/limited, 1 = PC/full
  * is_bt2020: 0 = BT.709 matrix, 1 = BT.2020 NCL matrix
+ * dst_w, dst_h: output upright texture dimensions (may differ from source when downscaled/rotated)
+ * rotation_cw: clockwise rotation in degrees (0, 90, 180, 270) applied on GPU
  */
 int lumen_pl_tonemap_yuv(
     LumenPlacebo *ctx,
@@ -205,12 +207,15 @@ int lumen_pl_tonemap_yuv(
     const uint8_t *p0, int stride0,
     const uint8_t *p1, int stride1,
     const uint8_t *p2, int stride2,
+    int dst_w,
+    int dst_h,
+    int rotation_cw,
     int base_transfer,
     int full_range,
     int is_bt2020,
     uint8_t *out_rgba
 ) {
-    if (!ctx || !p0 || !p1 || !out_rgba || width <= 0 || height <= 0) {
+    if (!ctx || !p0 || !p1 || !out_rgba || width <= 0 || height <= 0 || dst_w <= 0 || dst_h <= 0) {
         return -1;
     }
     int num_planes = (fmt_id == 3 || fmt_id == 4) ? 3 : 2;
@@ -228,11 +233,11 @@ int lumen_pl_tonemap_yuv(
     int ph[3] = { height, ch, ch };
     const char *fn[3] = { y_fmt_name, c_fmt_name, c_fmt_name };
 
-    if (!ctx->dst_tex || ctx->tex_w != width || ctx->tex_h != height) {
+    if (!ctx->dst_tex || ctx->tex_w != dst_w || ctx->tex_h != dst_h) {
         pl_tex_destroy(gpu, &ctx->dst_tex);
         struct pl_tex_params dst_params = {
-            .w = width,
-            .h = height,
+            .w = dst_w,
+            .h = dst_h,
             .format = pl_find_named_fmt(gpu, "rgba8"),
             .renderable = true,
             .host_readable = true,
@@ -244,8 +249,8 @@ int lumen_pl_tonemap_yuv(
         if (!ctx->dst_tex) {
             return -3;
         }
-        ctx->tex_w = width;
-        ctx->tex_h = height;
+        ctx->tex_w = dst_w;
+        ctx->tex_h = dst_h;
     }
 
     for (int i = 0; i < num_planes; i++) {
@@ -301,10 +306,16 @@ int lumen_pl_tonemap_yuv(
         repr.bits.bit_shift = 0;
     }
 
+    pl_rotation pl_rot = PL_ROTATION_0;
+    if (rotation_cw == 90) pl_rot = PL_ROTATION_90;
+    else if (rotation_cw == 180) pl_rot = PL_ROTATION_180;
+    else if (rotation_cw == 270) pl_rot = PL_ROTATION_270;
+
     struct pl_frame image = {
         .num_planes = num_planes,
         .repr = repr,
         .color = pick_src_csp(base_transfer),
+        .rotation = pl_rot,
     };
     if (num_planes == 2) {
         image.planes[0] = (struct pl_plane){
@@ -357,7 +368,7 @@ int lumen_pl_tonemap_yuv(
 
     struct pl_tex_transfer_params dl = {
         .tex = ctx->dst_tex,
-        .row_pitch = (size_t)width * 4,
+        .row_pitch = (size_t)dst_w * 4,
         .ptr = (void *)out_rgba,
     };
     if (!pl_tex_download(gpu, &dl)) {
@@ -394,6 +405,9 @@ int lumen_pl_tonemap_yuv(
     const uint8_t *p0, int stride0,
     const uint8_t *p1, int stride1,
     const uint8_t *p2, int stride2,
+    int dst_w,
+    int dst_h,
+    int rotation_cw,
     int base_transfer,
     int full_range,
     int is_bt2020,
@@ -401,6 +415,7 @@ int lumen_pl_tonemap_yuv(
 ) {
     (void)ctx; (void)fmt_id; (void)width; (void)height;
     (void)p0; (void)stride0; (void)p1; (void)stride1; (void)p2; (void)stride2;
+    (void)dst_w; (void)dst_h; (void)rotation_cw;
     (void)base_transfer; (void)full_range; (void)is_bt2020; (void)out_rgba;
     return -1;
 }

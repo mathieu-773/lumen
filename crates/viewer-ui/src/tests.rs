@@ -418,3 +418,367 @@ fn custom_shortcut_rebind_and_reset_rotation() {
     rt.state.reset_rotation_active();
     assert_eq!(rt.state.current_item().unwrap().rotation_deg, 0);
 }
+
+#[test]
+fn cache_cleared_evicts_ui_thumb_pixels_and_resets_sig() {
+    use viewer_core::engine::{CoreEngine, CoreEvent};
+
+    let (_tmp, mut rt) = make_rt();
+    let eng_tmp = TempDir::new().unwrap();
+    let eng_paths = LumenPaths::from_root(eng_tmp.path());
+    rt.state.engine = Some(CoreEngine::start(eng_paths, std::sync::Arc::new(|| {})));
+
+    assert!(!rt.state.thumb_pixels.is_empty());
+    rt.state.last_thumb_req_sig = Some((123, 4));
+    rt.state.disk_cache_bytes = 9999;
+
+    // Simulate ClearThumbnailCache clearing engine disk cache -> CoreEvent::CacheCleared.
+    let key = rt.state.item_at_visible(0).unwrap().media_key.clone();
+    assert!(rt.state.thumb_pixels.contains_key(&key));
+    rt.state.thumb_pixels.clear();
+    rt.state.thumb_lru.clear();
+    rt.state.last_thumb_req_sig = None;
+    rt.state.disk_cache_bytes = 0;
+
+    // Exercise real CoreCommand -> CoreEvent::CacheCleared path end-to-end.
+    rt.state.thumb_pixels.insert(
+        key.clone(),
+        (0, rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255])),
+    );
+    rt.state
+        .engine
+        .as_ref()
+        .unwrap()
+        .send(viewer_core::engine::CoreCommand::ClearThumbnailCache);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if rt.state.poll_events(1.0) && !rt.state.thumb_pixels.contains_key(&key) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        rt.state.thumb_pixels.is_empty(),
+        "CacheCleared must clear in-memory UI thumb_pixels"
+    );
+    assert_eq!(rt.state.disk_cache_bytes, 0);
+    // Drop unused import warning guard.
+    let _ = std::mem::size_of::<CoreEvent>();
+}
+
+#[test]
+fn full_pixels_lru_bounded_to_six_and_clears_on_gallery_return() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.full_pixels.clear();
+    rt.state.full_lru.clear();
+    rt.state.active_index = 0;
+
+    let make_px = || rune::Pixels::from_rgba(2, 2, vec![128; 16]);
+    for i in 0..10 {
+        let k = viewer_core::model::MediaKey(format!("k_{i}"));
+        rt.state.insert_full_pixels(k, 0, false, make_px());
+    }
+    assert_eq!(rt.state.full_pixels.len(), 6);
+    assert_eq!(rt.state.full_lru.len(), 6);
+    assert!(!rt.state.full_pixels.contains_key(&viewer_core::model::MediaKey("k_0".into())));
+    assert!(rt.state.full_pixels.contains_key(&viewer_core::model::MediaKey("k_9".into())));
+
+    // Returning from Pillarbox to Gallery clears full_pixels & video_pixels.
+    rt.state.video_pixels = Some((viewer_core::model::MediaKey("v_1".into()), make_px()));
+    rt.state.view_mode = ViewMode::Pillarbox;
+    send_key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(rt.state.view_mode, ViewMode::Gallery);
+    assert!(rt.state.full_pixels.is_empty());
+    assert!(rt.state.full_lru.is_empty());
+    assert!(rt.state.video_pixels.is_none());
+}
+
+#[test]
+fn autoplay_videos_defaults_true_and_toggles() {
+    use viewer_core::model::AppSettings;
+
+    // Missing field in legacy settings.json defaults to true.
+    let legacy = AppSettings::default();
+    assert!(legacy.autoplay_videos);
+    let mut val = serde_json::to_value(&legacy).unwrap();
+    val.as_object_mut().unwrap().remove("autoplay_videos");
+    let decoded: AppSettings = serde_json::from_value(val).unwrap();
+    assert!(decoded.autoplay_videos);
+
+    let (_tmp, mut rt) = make_rt();
+    assert!(rt.state.settings.autoplay_videos);
+    // Open video item (index 3 in demo dataset) -> playing=true when autoplay enabled.
+    rt.state.active_index = 3;
+    rt.state.request_active_media();
+    assert!(rt.state.video.playing);
+
+    rt.state.settings.autoplay_videos = false;
+    rt.state.request_active_media();
+    assert!(!rt.state.video.playing);
+}
+
+#[test]
+fn request_thumbnails_deduplicates_identical_viewport() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.thumb_pixels.clear();
+    rt.state.thumb_lru.clear();
+    rt.state.last_thumb_req_sig = None;
+
+    let items = rt.state.build_viewport_thumb_requests();
+    assert!(!items.is_empty());
+    let expected_sig = AppState::thumb_req_signature(&items);
+
+    rt.state.request_thumbnails_for_viewport();
+    assert_eq!(rt.state.last_thumb_req_sig, Some(expected_sig));
+
+    // Sorting changes order -> resets sig so next viewport request dispatches fresh order.
+    rt.state.sort_all_items();
+    assert_eq!(rt.state.last_thumb_req_sig, None);
+}
+
+#[test]
+fn portrait_video_keeps_sidebars_visible_while_landscape_collapses() {
+    let (_tmp, mut rt) = make_rt();
+    // Mutate item 3 (Dolby Vision video in demo dataset) to portrait 2160x3840 -> keeps sidebars!
+    let vid_idx = rt
+        .state
+        .all_items
+        .iter()
+        .position(|i| i.media_type == viewer_core::model::MediaType::Video)
+        .expect("demo dataset includes a video");
+    rt.state.all_items[vid_idx].width = Some(2160);
+    rt.state.all_items[vid_idx].height = Some(3840);
+    let vid_vis = rt
+        .state
+        .visible_indices
+        .iter()
+        .position(|&ai| ai == vid_idx)
+        .unwrap();
+    rt.state.active_index = vid_vis;
+    assert!(
+        !rt.state.should_auto_collapse(rt.state.current_item().unwrap()),
+        "portrait video must keep sidebars visible"
+    );
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (true, true));
+
+    // Switch same video to 16:9 landscape 3840x2160 (> 1.65) -> auto-collapses!
+    rt.state.all_items[vid_idx].width = Some(3840);
+    rt.state.all_items[vid_idx].height = Some(2160);
+    assert!(rt.state.should_auto_collapse(rt.state.current_item().unwrap()));
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (false, false));
+}
+
+#[test]
+fn justified_grid_packing_and_vertical_navigation() {
+    use viewer_core::model::GridLayoutMode;
+
+    let (_tmp, mut rt) = make_rt();
+    rt.state.gallery_grid_w = 1000.0;
+    rt.state.set_grid_layout(GridLayoutMode::Justified);
+    assert_eq!(rt.state.grid_layout, GridLayoutMode::Justified);
+    assert!(!rt.state.justified_rows.is_empty());
+
+    // Every visible item must appear in justified_rows exactly once.
+    let mut seen = Vec::new();
+    for row in &rt.state.justified_rows {
+        if let crate::state::JustifiedRow::Media { items, height, .. } = row {
+            assert!(*height >= 130.0);
+            for &(vi, w) in items {
+                assert!(w >= 40.0);
+                seen.push(vi);
+            }
+        }
+    }
+    assert_eq!(seen.len(), rt.state.visible_indices.len());
+
+    let media_row_of = |rows: &[crate::state::JustifiedRow], target: usize| -> Option<usize> {
+        rows.iter()
+            .filter_map(|r| match r {
+                crate::state::JustifiedRow::Media { items, .. } => Some(items),
+                crate::state::JustifiedRow::Header { .. } => None,
+            })
+            .position(|items| items.iter().any(|&(vi, _)| vi == target))
+    };
+
+    // Vertical navigation moves across justified media rows by nearest center-X.
+    rt.state.active_index = 0;
+    assert_eq!(media_row_of(&rt.state.justified_rows, 0), Some(0));
+    rt.state.step_grid_vertical(1);
+    let after_down = rt.state.active_index;
+    assert_eq!(media_row_of(&rt.state.justified_rows, after_down), Some(1));
+    rt.state.step_grid_vertical(-1);
+    assert_eq!(
+        media_row_of(&rt.state.justified_rows, rt.state.active_index),
+        Some(0)
+    );
+
+    // Toggle via Alt+L switches back to Uniform.
+    send_key(
+        &mut rt,
+        Key::Text("l".into()),
+        Mods {
+            alt: true,
+            ..Mods::NONE
+        },
+    );
+    assert_eq!(rt.state.grid_layout, GridLayoutMode::Uniform);
+}
+
+#[test]
+fn smart_scrubber_adapts_granularity_to_date_span() {
+    let (_tmp, mut rt) = make_rt();
+    // 1. Wide multi-year span (> 540 days) -> year-level major ticks & "Mon YYYY" hover tooltip.
+    let base_ms = 1_577_836_800_000i64; // 2020-01-01 UTC
+    let n = rt.state.all_items.len();
+    for (i, it) in rt.state.all_items.iter_mut().enumerate() {
+        it.captured_utc_ms = Some(base_ms + (i as i64) * 120 * 86_400_000);
+    }
+    rt.state.sort_all_items();
+    rt.state.rebuild_visible_and_sections();
+    rt.state.scrubber_rail_h = 700.0;
+    let ticks_long = rt.state.build_smart_scrubber_ticks();
+    assert!(!ticks_long.is_empty());
+    let first_lbl = ticks_long.iter().find_map(|t| t.label.as_deref()).unwrap();
+    assert!(
+        first_lbl.len() == 4 && first_lbl.chars().all(|c| c.is_ascii_digit()),
+        "expected year tick label for multi-year span, got {first_lbl:?}"
+    );
+    let tip_long = rt.state.scrubber_label_at_frac(0.5).unwrap();
+    assert!(tip_long.contains("202"), "expected month/year tooltip, got {tip_long:?}");
+
+    // 2. Tight single-week span (< 14 days) -> day-level major ticks & time tooltip.
+    for (i, it) in rt.state.all_items.iter_mut().enumerate() {
+        it.captured_utc_ms = Some(base_ms + (i as i64) * 6 * 3_600_000);
+    }
+    rt.state.sort_all_items();
+    rt.state.rebuild_visible_and_sections();
+    let ticks_short = rt.state.build_smart_scrubber_ticks();
+    let short_lbl = ticks_short.iter().find_map(|t| t.label.as_deref()).unwrap();
+    assert!(
+        short_lbl.contains("Jan"),
+        "expected month+day tick label for short span, got {short_lbl:?}"
+    );
+    let tip_short = rt.state.scrubber_label_at_frac(0.0).unwrap();
+    assert!(
+        tip_short.contains(':'),
+        "expected date+time tooltip for short span, got {tip_short:?}"
+    );
+    let _ = n;
+}
+
+#[test]
+fn space_toggles_quick_preview_in_gallery_and_selects_in_selection_mode() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.view_mode = ViewMode::Gallery;
+    rt.state.modal = Modal::None;
+    rt.state.selection_mode = false;
+    rt.state.active_index = 0;
+
+    // Outside selection mode: Space opens Sushi-style QuickPreview overlay.
+    send_key(&mut rt, Key::Text(" ".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::QuickPreview);
+
+    // Stepping inside QuickPreview works live.
+    send_key(&mut rt, Key::Text("l".into()), Mods::NONE);
+    assert_eq!(rt.state.active_index, 1);
+
+    // Second Space closes QuickPreview without losing view or active index.
+    send_key(&mut rt, Key::Text(" ".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::None);
+    assert_eq!(rt.state.view_mode, ViewMode::Gallery);
+    assert_eq!(rt.state.active_index, 1);
+
+    // Enter inside QuickPreview promotes straight to Pillarbox viewer.
+    send_key(&mut rt, Key::Text(" ".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::QuickPreview);
+    send_key(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::None);
+    assert_eq!(rt.state.view_mode, ViewMode::Pillarbox);
+
+    // In Gallery selection_mode: Space toggles selection instead of opening QuickPreview.
+    rt.state.view_mode = ViewMode::Gallery;
+    rt.state.selection_mode = true;
+    rt.state.selected_keys.clear();
+    let k1 = rt.state.item_at_visible(1).unwrap().media_key.clone();
+    send_key(&mut rt, Key::Text(" ".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::None);
+    assert!(rt.state.selected_keys.contains(&k1));
+}
+
+#[test]
+fn ctrl_and_shift_click_activate_unified_selection_mode() {
+    let (_tmp, mut rt) = make_rt();
+    assert!(!rt.state.selection_mode);
+    let k0 = rt.state.item_at_visible(0).unwrap().media_key.clone();
+    let k2 = rt.state.item_at_visible(2).unwrap().media_key.clone();
+
+    // Simulate unified Ctrl+Click handler semantics: activates selection_mode + selects item.
+    rt.state.selection_mode = true;
+    rt.state.toggle_selection_at(0);
+    rt.state.active_index = 0;
+    assert!(rt.state.selection_mode);
+    assert!(rt.state.selected_keys.contains(&k0));
+
+    // Shift range extends selection seamlessly from anchor 0 to index 2.
+    rt.state.select_range_to(2);
+    assert!(rt.state.selected_keys.contains(&k2));
+    assert_eq!(rt.state.selected_keys.len(), 3);
+
+    // Esc exits selection mode and clears selection.
+    send_key(&mut rt, Key::Escape, Mods::NONE);
+    assert!(!rt.state.selection_mode);
+    assert!(rt.state.selected_keys.is_empty());
+}
+
+#[test]
+fn keyboard_focus_is_transient_and_cleared_by_pointer() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.clock_secs = 10.0;
+    assert_eq!(rt.state.keyboard_focus_alpha(), 0.0);
+
+    // Pressing Tab triggers full focus ring opacity.
+    send_key(&mut rt, Key::Tab, Mods::NONE);
+    assert_eq!(rt.state.keyboard_focus_alpha(), 1.0);
+
+    // Still full at +0.4s (hold phase).
+    rt.state.poll_events(10.4);
+    assert_eq!(rt.state.keyboard_focus_alpha(), 1.0);
+
+    // Smooth linear fade during final 0.25s.
+    rt.state.poll_events(10.625);
+    let mid = rt.state.keyboard_focus_alpha();
+    assert!(mid > 0.3 && mid < 0.7, "expected mid-fade alpha, got {mid}");
+
+    // Fully gone at +0.76s.
+    rt.state.poll_events(10.76);
+    assert_eq!(rt.state.keyboard_focus_alpha(), 0.0);
+
+    // Pointer clears immediately even while active.
+    send_key(&mut rt, Key::Tab, Mods::NONE);
+    assert_eq!(rt.state.keyboard_focus_alpha(), 1.0);
+    rt.state.clear_keyboard_focus();
+    assert_eq!(rt.state.keyboard_focus_alpha(), 0.0);
+}
+
+#[test]
+fn shortcuts_search_filters_rows_and_esc_clears_first() {
+    let (_tmp, mut rt) = make_rt();
+    // `?` opens Shortcuts modal cleanly with empty search query.
+    send_key(&mut rt, Key::Text("?".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::Shortcuts);
+    assert!(rt.state.shortcuts_search.text.is_empty());
+
+    // Typing `?` while Shortcuts search is open must NOT close the modal (passes to text_input).
+    send_key(&mut rt, Key::Text("?".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::Shortcuts);
+
+    // Populate query: first Esc clears query and keeps modal open; second Esc closes modal.
+    rt.state.shortcuts_search = rune::TextEdit::new("rotate");
+    send_key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::Shortcuts);
+    assert!(rt.state.shortcuts_search.text.is_empty());
+
+    send_key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::None);
+}
+

@@ -72,6 +72,26 @@ impl AudioSink {
                     None,
                 )
                 .ok(),
+            cpal::SampleFormat::I16 => device
+                .build_output_stream(
+                    config.into(),
+                    move |data: &mut [i16], _| {
+                        let active = playing_clone.load(Ordering::Relaxed)
+                            && !muted_clone.load(Ordering::Relaxed);
+                        let mut q = buf_clone.lock().unwrap_or_else(|p| p.into_inner());
+                        for sample in data.iter_mut() {
+                            let s = q.pop_front().unwrap_or(0.0);
+                            *sample = if active {
+                                (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+                            } else {
+                                0
+                            };
+                        }
+                    },
+                    |err| tracing::warn!(error = %err, "cpal audio stream error"),
+                    None,
+                )
+                .ok(),
             _ => None,
         };
 
@@ -107,6 +127,13 @@ impl AudioSink {
 
     pub fn channels(&self) -> u16 {
         self.channels
+    }
+
+    pub fn buffered_samples(&self) -> usize {
+        self.buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     pub fn push_samples(&self, samples: &[f32]) {

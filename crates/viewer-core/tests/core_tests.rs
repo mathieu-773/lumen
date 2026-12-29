@@ -503,13 +503,13 @@ fn icc_display_p3_transform_and_rotation_and_thumb_lru() {
     assert_eq!(raw, vec![12, 34, 56, 255]);
 
     // EXIF orientation & rotation
-    let img = DecodedImage {
-        width: 2,
-        height: 1,
-        rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
-        color_space: "sRGB".into(),
-        from_embedded_thumb: false,
-    };
+    let img = DecodedImage::from_rgba_vec(
+        2,
+        1,
+        vec![255, 0, 0, 255, 0, 0, 255, 255],
+        "sRGB",
+        false,
+    );
     let rot90 = rotate_cw(&img, 90);
     assert_eq!((rot90.width, rot90.height), (1, 2));
     let orient3 = apply_exif_orientation(img.clone(), Some(3));
@@ -529,7 +529,7 @@ fn icc_display_p3_transform_and_rotation_and_thumb_lru() {
     let cache = DiskThumbCache::new(tmp.path().join("thumbs"), 1);
     let key = MediaKey("100_abcdef01".into());
     let thumb = get_or_generate_thumbnail(&cache, &key, &png_path, MediaType::Image).unwrap();
-    assert_eq!(thumb.width.max(thumb.height), 400);
+    assert_eq!(thumb.width.max(thumb.height), 600);
     assert!(cache.contains(&key));
 }
 
@@ -547,13 +547,13 @@ fn ram_lru_directional_window_and_eviction() {
 
     let mut cache = RamFrameCache::new(1); // 1 MiB budget
     let make_frame = || {
-        Arc::new(DecodedImage {
-            width: 512,
-            height: 300,
-            rgba: vec![0u8; 512 * 300 * 4], // ~600 KiB
-            color_space: "sRGB".into(),
-            from_embedded_thumb: false,
-        })
+        Arc::new(DecodedImage::from_rgba_vec(
+            512,
+            300,
+            vec![0u8; 512 * 300 * 4], // ~600 KiB
+            "sRGB",
+            false,
+        ))
     };
     let e1 = cache.insert(MediaKey("1_a".into()), make_frame());
     assert!(e1.is_empty());
@@ -765,3 +765,339 @@ fn benchmark_real_test_media() {
         }
     }
 }
+
+#[test]
+fn disk_thumb_cache_v3_purges_legacy_v1_and_v2_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().join("thumbs");
+    let legacy_v1_dir = base.join("ab");
+    let legacy_v2_dir = base.join("v2");
+    let unrelated_dir = base.join("notes");
+    fs::create_dir_all(&legacy_v1_dir).unwrap();
+    fs::create_dir_all(&legacy_v2_dir).unwrap();
+    fs::create_dir_all(&unrelated_dir).unwrap();
+    fs::write(legacy_v1_dir.join("old.webp"), b"stale1").unwrap();
+    fs::write(legacy_v2_dir.join("old2.webp"), b"stale2").unwrap();
+    fs::write(unrelated_dir.join("keep.txt"), b"keep").unwrap();
+
+    let cache = DiskThumbCache::new(base.clone(), 16);
+    assert!(!legacy_v1_dir.exists(), "legacy v1 2-hex cache dir must be purged");
+    assert!(!legacy_v2_dir.exists(), "legacy v2 cache dir must be purged");
+    assert!(unrelated_dir.exists(), "unrelated dirs must stay untouched");
+
+    let key = MediaKey("42_cdef1234".into());
+    cache.put(&key, b"newwebp").unwrap();
+    let stored = cache.path_for(&key);
+    assert!(stored.starts_with(base.join("v3")));
+    assert!(stored.is_file());
+    assert_eq!(cache.get(&key).unwrap(), b"newwebp");
+}
+
+#[test]
+fn jpeg_scaled_decode_24mp_fast_and_accurate() {
+    let tmp = TempDir::new().unwrap();
+    let jpg_path = tmp.path().join("dslr_24mp.jpg");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=6000x4000:rate=1",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "4",
+            jpg_path.to_str().unwrap(),
+        ])
+        .status();
+    let Ok(status) = st else {
+        eprintln!("ffmpeg CLI not available; skipping 24MP JPEG test");
+        return;
+    };
+    assert!(status.success(), "ffmpeg failed to synthesize 24MP JPEG");
+
+    let t_th = Instant::now();
+    let thumb = viewer_core::decode::decode_image_scaled(&jpg_path, Some(600), None, 0).unwrap();
+    let th_ms = t_th.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!((thumb.width, thumb.height), (600, 400));
+
+    let t_disp = Instant::now();
+    let disp = viewer_core::decode::decode_image_scaled(&jpg_path, Some(2560), None, 0).unwrap();
+    let disp_ms = t_disp.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!((disp.width, disp.height), (2560, 1707));
+    eprintln!("24MP JPEG scaled decode: thumb={th_ms:.1} ms, display={disp_ms:.1} ms");
+}
+
+#[test]
+fn video_rotated_4k_hlg_with_audio_scales_and_decodes_audio() {
+    use viewer_core::video::audio::AudioSink;
+    use viewer_core::video::extract_first_keyframe_scaled;
+
+    let tmp = TempDir::new().unwrap();
+    let mp4_path = tmp.path().join("rot_4k_hlg_audio.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-display_rotation:v:0",
+            "-90",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=3840x2160:rate=30:duration=0.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "arib-std-b67",
+            "-colorspace",
+            "bt2020nc",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            mp4_path.to_str().unwrap(),
+        ])
+        .status();
+    let Ok(status) = st else {
+        eprintln!("ffmpeg CLI not available; skipping rotated 4K HLG audio test");
+        return;
+    };
+    if !status.success() {
+        eprintln!("ffmpeg failed to build 4K 10-bit HLG sample (encoder missing?); skipping");
+        return;
+    }
+
+    let meta = probe_video_metadata(&mp4_path);
+    assert_eq!(meta.base_transfer, viewer_core::model::BaseTransfer::Hlg);
+
+    let sink = AudioSink::try_new(true);
+    let mut dec =
+        VideoDecoder::open_for_playback(&mp4_path, sink.sample_rate(), sink.channels()).unwrap();
+    assert!(dec.has_audio(), "expected decoded audio stream");
+
+    let mut got_frame = None;
+    for _ in 0..10 {
+        if let Some((f, _)) = dec.next_frame_paced(None, 0, Some(&sink)).unwrap() {
+            got_frame = Some(f);
+            if sink.buffered_samples() > 0 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let frame = got_frame.expect("expected at least one decoded video frame");
+    assert!(
+        frame.image.width.max(frame.image.height) <= 1920,
+        "video output must be downscaled <= 1920px, got {}x{}",
+        frame.image.width,
+        frame.image.height
+    );
+    if meta.rotation_deg % 180 == 90 {
+        assert_eq!((frame.image.width, frame.image.height), (1080, 1920));
+    }
+    assert!(
+        sink.buffered_samples() > 0,
+        "expected resampled PCM samples pushed into AudioSink"
+    );
+
+    let thumb_kf = extract_first_keyframe_scaled(&mp4_path, 600).unwrap();
+    assert!(
+        thumb_kf.width.max(thumb_kf.height) <= 600,
+        "video thumb keyframe must be <= 600px, got {}x{}",
+        thumb_kf.width,
+        thumb_kf.height
+    );
+}
+
+#[test]
+fn legacy_video_db_migration_reprobes_missing_rotation_and_transfer() {
+    use viewer_core::engine::{CoreCommand, CoreEngine, CoreEvent};
+    use viewer_core::paths::LumenPaths;
+
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+    let mp4_path = media_dir.join("legacy.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.3:size=320x240:rate=15",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            mp4_path.to_str().unwrap(),
+        ])
+        .status();
+    let Ok(status) = st else {
+        eprintln!("ffmpeg CLI not available; skipping legacy video migration test");
+        return;
+    };
+    assert!(status.success());
+
+    let paths = LumenPaths::from_root(tmp.path().join("app"));
+    paths.ensure_dirs().unwrap();
+    let (key, file_size) = compute_media_key(&mp4_path).unwrap();
+
+    // Seed a legacy 0.1.0 video row with missing video_rotation_deg / base_transfer and user rating=4.
+    {
+        let store = LibraryStore::open(paths.db_path()).unwrap();
+        let legacy = MediaItem {
+            media_key: key.clone(),
+            last_known_path: mp4_path.clone(),
+            file_size,
+            media_type: MediaType::Video,
+            width: Some(320),
+            height: Some(240),
+            captured_utc_ms: Some(1_700_000_000_000),
+            timestamp_source: TimestampSource::Mtime,
+            tz_offset_min: Some(0),
+            camera_make: None,
+            camera_model: None,
+            exif_summary: viewer_core::model::ExifSummary {
+                video_rotation_deg: None,
+                base_transfer: None,
+                ..Default::default()
+            },
+            gps_lat: None,
+            gps_lon: None,
+            location_label: None,
+            rating: 4,
+            is_favorite: false,
+            is_rejected: false,
+            rotation_deg: 0,
+            updated_at_ms: 0,
+        };
+        store.upsert_ingested_item(&legacy).unwrap();
+    }
+
+    let engine = CoreEngine::start(paths.clone(), Arc::new(|| {}));
+    engine.send(CoreCommand::OpenFolder {
+        path: media_dir,
+        include_subfolders: true,
+    });
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let mut done = false;
+    while Instant::now() < deadline {
+        for ev in engine.drain_events() {
+            if matches!(ev, CoreEvent::FolderScanComplete { .. }) {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(done, "FolderScanComplete should fire");
+    drop(engine);
+
+    let store = LibraryStore::open(paths.db_path()).unwrap();
+    let updated = store.get_item(&key).unwrap().unwrap();
+    assert_eq!(updated.rating, 4, "user rating must be preserved on re-probe");
+    assert_eq!(updated.exif_summary.video_rotation_deg, Some(0));
+    assert_eq!(
+        updated.exif_summary.base_transfer,
+        Some(viewer_core::model::BaseTransfer::Sdr)
+    );
+}
+
+#[test]
+fn video_meta_extracts_android_xiaomi_mdta_camera_atoms() {
+    let tmp = TempDir::new().unwrap();
+    let mp4_path = tmp.path().join("xiaomi_dv_sample.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:size=160x120:rate=15:duration=0.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            mp4_path.to_str().unwrap(),
+        ])
+        .status();
+    let Ok(status) = st else {
+        eprintln!("ffmpeg CLI not available; skipping Xiaomi mdta atom test");
+        return;
+    };
+    assert!(status.success());
+
+    // Build an ISO BMFF `keys` + `ilst` payload mimicking Xiaomi 15 trailing metadata atoms.
+    let make_box = |fourcc: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    };
+    let make_key_entry = |name: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + name.len());
+        out.extend_from_slice(&((8 + name.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"mdta");
+        out.extend_from_slice(name);
+        out
+    };
+    let make_ilst_item = |idx: u32, val: &[u8]| -> Vec<u8> {
+        let mut data_payload = Vec::with_capacity(8 + val.len());
+        data_payload.extend_from_slice(&1u32.to_be_bytes()); // UTF-8 type
+        data_payload.extend_from_slice(&0u32.to_be_bytes()); // locale
+        data_payload.extend_from_slice(val);
+        let data_box = make_box(b"data", &data_payload);
+        make_box(&idx.to_be_bytes(), &data_box)
+    };
+
+    let mut keys_payload = Vec::new();
+    keys_payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    keys_payload.extend_from_slice(&2u32.to_be_bytes()); // entry_count = 2
+    keys_payload.extend_from_slice(&make_key_entry(b"com.android.manufacturer"));
+    keys_payload.extend_from_slice(&make_key_entry(b"com.xiaomi.product.marketname"));
+    let keys_box = make_box(b"keys", &keys_payload);
+
+    let mut ilst_payload = Vec::new();
+    ilst_payload.extend_from_slice(&make_ilst_item(1, b"Xiaomi"));
+    ilst_payload.extend_from_slice(&make_ilst_item(2, b"Xiaomi 15"));
+    let ilst_box = make_box(b"ilst", &ilst_payload);
+
+    let mut meta_payload = Vec::new();
+    meta_payload.extend_from_slice(&keys_box);
+    meta_payload.extend_from_slice(&ilst_box);
+    let free_box = make_box(b"free", &meta_payload);
+
+    let mut bytes = fs::read(&mp4_path).unwrap();
+    bytes.extend_from_slice(&free_box);
+    fs::write(&mp4_path, bytes).unwrap();
+
+    let meta = probe_video_metadata(&mp4_path);
+    assert_eq!(meta.camera_make.as_deref(), Some("Xiaomi"));
+    assert_eq!(meta.camera_model.as_deref(), Some("Xiaomi 15"));
+}
+

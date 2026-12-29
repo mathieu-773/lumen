@@ -15,13 +15,16 @@ pub mod thumb;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::ImageDecoder;
 use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
-use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace as ZuneColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::{JpegDecoder, JpegScale};
 
 use crate::decode::color::apply_icc_to_srgb;
 use crate::decode::orient::{apply_exif_orientation, rotate_cw_owned};
@@ -75,8 +78,8 @@ pub fn decode_image_scaled(
 
     let is_heif = matches!(ext.as_str(), "heic" | "heif" | "avif");
     let (mut decoded, icc_bytes) = match ext.as_str() {
-        "heic" | "heif" | "avif" => decode_heif_raw(path)?,
-        "jpg" | "jpeg" => decode_jpeg_raw(path)?,
+        "heic" | "heif" | "avif" => decode_heif_raw(path, max_edge)?,
+        "jpg" | "jpeg" => decode_jpeg_raw(path, max_edge)?,
         "webp" => (decode_webp(path)?, None),
         "png" => decode_png_raw(path)?,
         "tif" | "tiff" => decode_tiff_raw(path)?,
@@ -102,7 +105,9 @@ pub fn decode_image_scaled(
     }
 
     if let Some(ref prof) = icc_bytes {
-        decoded.color_space = apply_icc_to_srgb(path, &mut decoded.rgba, prof);
+        if let Some(slice) = Arc::get_mut(&mut decoded.rgba) {
+            decoded.color_space = apply_icc_to_srgb(path, slice, prof);
+        }
     }
 
     let elapsed_ms = start.elapsed().as_millis();
@@ -154,9 +159,11 @@ pub fn decode_embedded_thumbnail(path: &Path) -> Result<Option<DecodedImage>, De
                     return Ok(None);
                 };
                 let (mut out, icc) =
-                    heif_image_to_decoded(&img, thumb_handle.color_profile_raw(), true)?;
+                    heif_image_to_decoded(&img, thumb_handle.color_profile_raw(), true, None)?;
                 if let Some(ref prof) = icc {
-                    out.color_space = apply_icc_to_srgb(path, &mut out.rgba, prof);
+                    if let Some(slice) = Arc::get_mut(&mut out.rgba) {
+                        out.color_space = apply_icc_to_srgb(path, slice, prof);
+                    }
                 }
                 // Do NOT apply EXIF Orientation after libheif decode (already transformed natively).
                 return Ok(Some(out));
@@ -184,13 +191,13 @@ pub fn decode_embedded_thumbnail(path: &Path) -> Result<Option<DecodedImage>, De
                 return Ok(None);
             };
             let rgba = ensure_rgba(pixels, info.width as usize, info.height as usize);
-            let out = DecodedImage {
-                width: info.width as u32,
-                height: info.height as u32,
+            let out = DecodedImage::from_rgba_vec(
+                info.width as u32,
+                info.height as u32,
                 rgba,
-                color_space: "sRGB".to_string(),
-                from_embedded_thumb: true,
-            };
+                "sRGB",
+                true,
+            );
             let primary_landscape = handle.width() >= handle.height();
             let thumb_landscape = info.width >= info.height;
             let needs_orient = orient
@@ -216,20 +223,23 @@ pub fn decode_embedded_thumbnail(path: &Path) -> Result<Option<DecodedImage>, De
                 return Ok(None);
             };
             let rgba = ensure_rgba(pixels, info.width as usize, info.height as usize);
-            let out = DecodedImage {
-                width: info.width as u32,
-                height: info.height as u32,
+            let out = DecodedImage::from_rgba_vec(
+                info.width as u32,
+                info.height as u32,
                 rgba,
-                color_space: "sRGB".to_string(),
-                from_embedded_thumb: true,
-            };
+                "sRGB",
+                true,
+            );
             Ok(Some(apply_exif_orientation(out, orient)))
         }
         _ => Ok(None),
     }
 }
 
-fn decode_heif_raw(path: &Path) -> Result<(DecodedImage, Option<Vec<u8>>), DecodeError> {
+fn decode_heif_raw(
+    path: &Path,
+    max_edge: Option<u32>,
+) -> Result<(DecodedImage, Option<Vec<u8>>), DecodeError> {
     let path_str = path
         .to_str()
         .ok_or_else(|| DecodeError::Heif("non-UTF8 path".to_string()))?;
@@ -246,13 +256,14 @@ fn decode_heif_raw(path: &Path) -> Result<(DecodedImage, Option<Vec<u8>>), Decod
     let img = lib_heif
         .decode(&handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
         .map_err(|e| DecodeError::Heif(e.to_string()))?;
-    heif_image_to_decoded(&img, handle.color_profile_raw(), false)
+    heif_image_to_decoded(&img, handle.color_profile_raw(), false, max_edge)
 }
 
 fn heif_image_to_decoded(
     img: &libheif_rs::Image,
     icc_profile: Option<libheif_rs::ColorProfileRaw>,
     from_embedded_thumb: bool,
+    max_edge: Option<u32>,
 ) -> Result<(DecodedImage, Option<Vec<u8>>), DecodeError> {
     let planes = img.planes();
     let interleaved = planes
@@ -262,8 +273,44 @@ fn heif_image_to_decoded(
     let h = interleaved.height as usize;
     let stride = interleaved.stride;
     let data = interleaved.data;
+    let icc_bytes = icc_profile.map(|p| p.data.to_vec());
 
     let row_bytes = w * 4;
+    // Fast path: resize directly from libheif's interleaved plane when tightly packed so a
+    // 32 MP Xiaomi HEIC never allocates/copies a transient 128 MB RGBA buffer before downscaling.
+    if let Some(edge) = max_edge {
+        let long = (w as u32).max(h as u32);
+        if long > edge && stride == row_bytes && data.len() >= row_bytes * h {
+            let scale = edge as f32 / long as f32;
+            let dst_w = (w as f32 * scale).round().max(1.0) as u32;
+            let dst_h = (h as f32 * scale).round().max(1.0) as u32;
+            if let Ok(src_view) = ImageRef::new(
+                w as u32,
+                h as u32,
+                &data[..row_bytes * h],
+                PixelType::U8x4,
+            ) {
+                let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
+                let mut resizer = Resizer::new();
+                let opts = ResizeOptions::new()
+                    .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
+                    .use_alpha(false);
+                if resizer.resize(&src_view, &mut dst_img, &opts).is_ok() {
+                    return Ok((
+                        DecodedImage::from_rgba_vec(
+                            dst_w,
+                            dst_h,
+                            dst_img.into_vec(),
+                            "sRGB",
+                            from_embedded_thumb,
+                        ),
+                        icc_bytes,
+                    ));
+                }
+            }
+        }
+    }
+
     let rgba = if stride == row_bytes && data.len() >= row_bytes * h {
         data[..row_bytes * h].to_vec()
     } else {
@@ -280,24 +327,53 @@ fn heif_image_to_decoded(
         buf
     };
 
-    let icc_bytes = icc_profile.map(|p| p.data.to_vec());
     Ok((
-        DecodedImage {
-            width: w as u32,
-            height: h as u32,
-            rgba,
-            color_space: "sRGB".to_string(),
-            from_embedded_thumb,
-        },
+        DecodedImage::from_rgba_vec(w as u32, h as u32, rgba, "sRGB", from_embedded_thumb),
         icc_bytes,
     ))
 }
 
-fn decode_jpeg_raw(path: &Path) -> Result<(DecodedImage, Option<Vec<u8>>), DecodeError> {
+fn decode_jpeg_raw(
+    path: &Path,
+    max_edge: Option<u32>,
+) -> Result<(DecodedImage, Option<Vec<u8>>), DecodeError> {
     let bytes = fs::read(path)?;
     let icc = extract_jpeg_icc_profile(&bytes);
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ZuneColorSpace::RGBA);
     let mut dec = JpegDecoder::new_with_options(Cursor::new(&bytes), opts);
+    dec.decode_headers()
+        .map_err(|e| DecodeError::Jpeg(format!("{e:?}")))?;
+
+    if let (Some(edge), Some(info)) = (max_edge, dec.info()) {
+        let long = (info.width as u32).max(info.height as u32);
+        let scale = if long >= edge.saturating_mul(8) {
+            Some(JpegScale::Eighth)
+        } else if long >= edge.saturating_mul(4) {
+            Some(JpegScale::Quarter)
+        } else if long >= edge.saturating_mul(2) {
+            Some(JpegScale::Half)
+        } else {
+            None
+        };
+        if let Some(sc) = scale {
+            if let (Some((sw, sh)), Some(buf_len)) = (
+                dec.scaled_dimensions(sc),
+                dec.scaled_output_buffer_size(sc),
+            ) {
+                let mut pixels = vec![0u8; buf_len];
+                if dec.decode_scaled_into(sc, &mut pixels).is_ok() {
+                    let rgba = ensure_rgba(pixels, sw, sh);
+                    return Ok((
+                        DecodedImage::from_rgba_vec(sw as u32, sh as u32, rgba, "sRGB", false),
+                        icc,
+                    ));
+                }
+                // Fallback for lossless or unsupported SOF frames: recreate clean decoder.
+                dec = JpegDecoder::new_with_options(Cursor::new(&bytes), opts);
+            }
+        }
+    }
+
     let pixels = dec
         .decode()
         .map_err(|e| DecodeError::Jpeg(format!("{e:?}")))?;
@@ -306,13 +382,7 @@ fn decode_jpeg_raw(path: &Path) -> Result<(DecodedImage, Option<Vec<u8>>), Decod
         .ok_or_else(|| DecodeError::Jpeg("missing JPEG dimensions".to_string()))?;
     let rgba = ensure_rgba(pixels, info.width as usize, info.height as usize);
     Ok((
-        DecodedImage {
-            width: info.width as u32,
-            height: info.height as u32,
-            rgba,
-            color_space: "sRGB".to_string(),
-            from_embedded_thumb: false,
-        },
+        DecodedImage::from_rgba_vec(info.width as u32, info.height as u32, rgba, "sRGB", false),
         icc,
     ))
 }
@@ -323,24 +393,24 @@ fn decode_webp(path: &Path) -> Result<DecodedImage, DecodeError> {
         let dyn_img = decoded.to_image();
         let rgba = dyn_img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        return Ok(DecodedImage {
-            width: w,
-            height: h,
-            rgba: rgba.into_raw(),
-            color_space: "sRGB".to_string(),
-            from_embedded_thumb: false,
-        });
+        return Ok(DecodedImage::from_rgba_vec(
+            w,
+            h,
+            rgba.into_raw(),
+            "sRGB",
+            false,
+        ));
     }
     let dyn_img = image::load_from_memory(&bytes)?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    Ok(DecodedImage {
-        width: w,
-        height: h,
-        rgba: rgba.into_raw(),
-        color_space: "sRGB".to_string(),
-        from_embedded_thumb: false,
-    })
+    Ok(DecodedImage::from_rgba_vec(
+        w,
+        h,
+        rgba.into_raw(),
+        "sRGB",
+        false,
+    ))
 }
 
 fn decode_png_raw(path: &Path) -> Result<(DecodedImage, Option<Vec<u8>>), DecodeError> {
@@ -350,13 +420,7 @@ fn decode_png_raw(path: &Path) -> Result<(DecodedImage, Option<Vec<u8>>), Decode
     let rgba_img = dyn_img.to_rgba8();
     let (w, h) = rgba_img.dimensions();
     Ok((
-        DecodedImage {
-            width: w,
-            height: h,
-            rgba: rgba_img.into_raw(),
-            color_space: "sRGB".to_string(),
-            from_embedded_thumb: false,
-        },
+        DecodedImage::from_rgba_vec(w, h, rgba_img.into_raw(), "sRGB", false),
         icc,
     ))
 }
@@ -371,13 +435,7 @@ fn decode_tiff_raw(path: &Path) -> Result<(DecodedImage, Option<Vec<u8>>), Decod
     let rgba_img = dyn_img.to_rgba8();
     let (w, h) = rgba_img.dimensions();
     Ok((
-        DecodedImage {
-            width: w,
-            height: h,
-            rgba: rgba_img.into_raw(),
-            color_space: "sRGB".to_string(),
-            from_embedded_thumb: false,
-        },
+        DecodedImage::from_rgba_vec(w, h, rgba_img.into_raw(), "sRGB", false),
         icc,
     ))
 }

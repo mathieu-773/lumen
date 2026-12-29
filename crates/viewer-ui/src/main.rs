@@ -1,5 +1,6 @@
 //! Lumen desktop viewer binary — Rune UI shell over `viewer-core`.
 
+mod icons;
 mod keymap;
 mod scenes;
 mod state;
@@ -61,6 +62,18 @@ const SCENES: &[SceneEntry] = &[
         s.set_grouping(viewer_core::model::TimelineGrouping::None);
         s.view_mode = ViewMode::Gallery;
         s.modal = Modal::None;
+    }),
+    ("gallery-justified", |s| {
+        s.load_demo_dataset();
+        s.set_grid_layout(viewer_core::model::GridLayoutMode::Justified);
+        s.view_mode = ViewMode::Gallery;
+        s.modal = Modal::None;
+    }),
+    ("quick-preview", |s| {
+        s.load_demo_dataset();
+        s.active_index = 0;
+        s.view_mode = ViewMode::Gallery;
+        s.modal = Modal::QuickPreview;
     }),
     ("pillarbox", |s| {
         s.load_demo_dataset();
@@ -160,16 +173,20 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         s.pending_filmstrip_center = false;
         s.pending_filmstrip_instant = false;
     }
-    if matches!(s.view_mode, ViewMode::Gallery) && s.pending_scroll_active_tile {
-        if let Some(it) = s.current_item() {
-            tx.scroll_into_view_in("gallery-scroll", format!("tile-{}", it.media_key.as_str()));
+    // Keep strictly event-driven: only wake for transient UI deadlines and focus fade tail.
+    let focus_due = s.keyboard_focus_until.map(|until| {
+        if until - now <= 0.28 {
+            (now + 0.016).min(until)
+        } else {
+            (until - 0.25).max(now + 0.016)
         }
-        s.pending_scroll_active_tile = false;
-    }
-    // Keep strictly event-driven: only schedule a timer wake when a toast or HUD pill must fade.
+    });
     let next_due = [
         s.toast.as_ref().map(|t| t.expires_at),
         s.hud_pill.as_ref().map(|h| h.expires_at),
+        s.copied_path_until,
+        s.copied_log_until,
+        focus_due,
     ]
     .into_iter()
     .flatten()
@@ -195,7 +212,12 @@ fn on_window_geometry(s: &mut AppState, geom: WindowGeometry, _tx: &mut Tx) -> b
             }
             s.zoom.canvas_w = (lw - 408.0).max(200.0);
             s.zoom.canvas_h = lh.max(200.0);
-            s.gallery_cols = ((lw - 76.0) / 224.0).floor().max(1.0) as usize;
+            s.gallery_cols = ((lw - 92.0) / 224.0).floor().max(1.0) as usize;
+            let new_grid_w = (lw - 92.0).max(320.0);
+            if (s.gallery_grid_w - new_grid_w).abs() > 4.0 {
+                s.gallery_grid_w = new_grid_w;
+                s.rebuild_justified_rows();
+            }
         }
     }
     false

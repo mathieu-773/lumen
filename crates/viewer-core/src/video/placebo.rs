@@ -30,6 +30,9 @@ unsafe extern "C" {
         stride1: i32,
         p2: *const u8,
         stride2: i32,
+        dst_w: i32,
+        dst_h: i32,
+        rotation_cw: i32,
         base_transfer: i32,
         full_range: i32,
         is_bt2020: i32,
@@ -85,7 +88,7 @@ impl PlToneMapper {
         }
     }
 
-    /// Direct planar/semi-planar YUV -> tone-mapped sRGB RGBA8 on the GPU via `libplacebo`.
+    /// Direct planar/semi-planar YUV -> downscaled, rotated, tone-mapped sRGB RGBA8 on GPU via `libplacebo`.
     #[allow(clippy::too_many_arguments)]
     pub fn tonemap_yuv(
         &mut self,
@@ -97,14 +100,17 @@ impl PlToneMapper {
         p1: &[u8],
         stride1: usize,
         p2: Option<(&[u8], usize)>,
+        dst_w: u32,
+        dst_h: u32,
+        rotation_cw: u16,
         base_transfer: BaseTransfer,
         full_range: bool,
         is_bt2020: bool,
     ) -> Option<Vec<u8>> {
-        if self.ptr.is_null() || width == 0 || height == 0 {
+        if self.ptr.is_null() || width == 0 || height == 0 || dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let expected = (width as usize) * (height as usize) * 4;
+        let expected = (dst_w as usize) * (dst_h as usize) * 4;
         let mut out = vec![0u8; expected];
         let (p2_ptr, stride2) = match p2 {
             Some((b, s)) => (b.as_ptr(), s as i32),
@@ -122,6 +128,9 @@ impl PlToneMapper {
                 stride1 as i32,
                 p2_ptr,
                 stride2,
+                dst_w as i32,
+                dst_h as i32,
+                (rotation_cw % 360) as i32,
                 Self::base_transfer_code(base_transfer),
                 full_range as i32,
                 is_bt2020 as i32,

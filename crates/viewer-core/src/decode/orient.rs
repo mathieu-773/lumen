@@ -43,13 +43,13 @@ pub fn apply_exif_orientation(img: DecodedImage, orientation: Option<u16>) -> De
         }
     }
 
-    DecodedImage {
-        width: new_w as u32,
-        height: new_h as u32,
-        rgba: dst,
-        color_space: img.color_space,
-        from_embedded_thumb: img.from_embedded_thumb,
-    }
+    DecodedImage::from_rgba_vec(
+        new_w as u32,
+        new_h as u32,
+        dst,
+        img.color_space,
+        img.from_embedded_thumb,
+    )
 }
 
 /// Rotate an RGBA8 image clockwise by `rotation_deg` (`0`, `90`, `180`, or `270`).
