@@ -115,6 +115,20 @@ fn build_toolbar(s: &AppState) -> El {
         group_row = group_row.child(btn);
     }
 
+    let sort_btn = el()
+        .key("btn-sort-order")
+        .px(10.0)
+        .py(5.0)
+        .radius(6.0)
+        .fill(theme::bg_elevated())
+        .border(1.0, theme::border_subtle())
+        .on_press(|s: &mut AppState| s.toggle_sort_order())
+        .child(
+            text(s.sort_order.label())
+                .font(theme::small_style())
+                .color(theme::text_secondary()),
+        );
+
     let select_btn = toolbar_btn(
         "btn-select",
         if s.selection_mode {
@@ -131,7 +145,10 @@ fn build_toolbar(s: &AppState) -> El {
         }
     });
 
-    let compare_btn = toolbar_btn("btn-compare", "Compare (c)", s.compare_select_mode).on_press(
+    let compare_cap = s.settings.binding_for(viewer_core::model::KeyAction::Compare).keycap_parts().join("+");
+    let export_cap = s.settings.binding_for(viewer_core::model::KeyAction::Export).keycap_parts().join("+");
+
+    let compare_btn = toolbar_btn_keycap("btn-compare", "Compare", &compare_cap, s.compare_select_mode).on_press(
         |s: &mut AppState| {
             if s.compare_select_mode {
                 s.compare_select_mode = false;
@@ -142,7 +159,7 @@ fn build_toolbar(s: &AppState) -> El {
         },
     );
 
-    let export_btn = toolbar_btn("btn-export", "Export (e)", false).on_press(|s: &mut AppState| {
+    let export_btn = toolbar_btn_keycap("btn-export", "Export", &export_cap, false).on_press(|s: &mut AppState| {
         s.modal = Modal::Export;
     });
     let shortcuts_btn = toolbar_btn("btn-shortcuts", "?", false).on_press(|s: &mut AppState| {
@@ -157,7 +174,7 @@ fn build_toolbar(s: &AppState) -> El {
         .w_full()
         .h(48.0)
         .px(14.0)
-        .gap(10.0)
+        .gap(8.0)
         .items_center()
         .fill(theme::bg_surface())
         .border(
@@ -191,6 +208,7 @@ fn build_toolbar(s: &AppState) -> El {
                 .grow(1.0),
         )
         .child(subfolder_btn)
+        .child(sort_btn)
         .child(group_row)
         .child(select_btn)
         .child(compare_btn)
@@ -244,6 +262,7 @@ fn build_filter_bar(s: &AppState) -> El {
                     RejectFilter::HideRejected
                 };
                 s.rebuild_visible_and_sections();
+                s.request_thumbnails_for_viewport();
             }),
         )
         .child(
@@ -254,12 +273,14 @@ fn build_filter_bar(s: &AppState) -> El {
                     RejectFilter::RejectedOnly
                 };
                 s.rebuild_visible_and_sections();
+                s.request_thumbnails_for_viewport();
             }),
         )
         .child(
             filter_pill("flt-fav", "Favorites", favs).on_press(|s: &mut AppState| {
                 s.filter.favorites_only = !s.filter.favorites_only;
                 s.rebuild_visible_and_sections();
+                s.request_thumbnails_for_viewport();
             }),
         )
         .child(
@@ -271,6 +292,7 @@ fn build_filter_bar(s: &AppState) -> El {
                 };
                 s.filter.unrated_only = false;
                 s.rebuild_visible_and_sections();
+                s.request_thumbnails_for_viewport();
             }),
         )
         .child(
@@ -282,6 +304,7 @@ fn build_filter_bar(s: &AppState) -> El {
                 };
                 s.filter.unrated_only = false;
                 s.rebuild_visible_and_sections();
+                s.request_thumbnails_for_viewport();
             }),
         )
         .child(
@@ -293,6 +316,7 @@ fn build_filter_bar(s: &AppState) -> El {
                 };
                 s.filter.unrated_only = false;
                 s.rebuild_visible_and_sections();
+                s.request_thumbnails_for_viewport();
             }),
         )
         .child(
@@ -302,12 +326,43 @@ fn build_filter_bar(s: &AppState) -> El {
                     s.filter.min_rating = None;
                 }
                 s.rebuild_visible_and_sections();
+                s.request_thumbnails_for_viewport();
             }),
         )
         .child(
-            filter_pill("flt-date", "Date Range (Alt+d)", date_on).on_press(|s: &mut AppState| {
-                s.modal = Modal::DateFilter;
-            }),
+            el().key("flt-date")
+                .px(9.0)
+                .py(3.5)
+                .radius(12.0)
+                .fill(if date_on {
+                    theme::accent_soft()
+                } else {
+                    theme::bg_elevated()
+                })
+                .border(
+                    1.0,
+                    if date_on {
+                        theme::accent()
+                    } else {
+                        theme::border_subtle()
+                    },
+                )
+                .on_press(|s: &mut AppState| {
+                    s.modal = Modal::DateFilter;
+                })
+                .child(
+                    row().gap(5.0).items_center()
+                        .child(
+                            text("Date Range")
+                                .font(theme::small_style())
+                                .color(if date_on {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_secondary()
+                                }),
+                        )
+                        .child(theme::keycap_inline("ALT+D")),
+                ),
         )
         .child(el().grow(1.0))
         .child(
@@ -346,13 +401,17 @@ fn build_compare_banner(s: &AppState) -> El {
                 .fill(theme::accent())
                 .on_press(|s: &mut AppState| s.confirm_compare_selection())
                 .child(
-                    text("Compare (Enter)")
-                        .font(theme::small_style())
-                        .color(theme::text_primary()),
+                    row().gap(6.0).items_center()
+                        .child(
+                            text("Compare")
+                                .font(theme::small_style())
+                                .color(theme::text_primary()),
+                        )
+                        .child(theme::keycap_inline("ENTER")),
                 ),
         )
         .child(
-            toolbar_btn("btn-compare-cancel", "Cancel (Esc)", false).on_press(|s: &mut AppState| {
+            toolbar_btn_keycap("btn-compare-cancel", "Cancel", "ESC", false).on_press(|s: &mut AppState| {
                 s.compare_select_mode = false;
                 s.selected_keys.clear();
             }),
@@ -364,6 +423,15 @@ fn build_sectioned_grid(s: &AppState) -> El {
         el().key("gallery-grid")
             .w_full()
             .h_fit()
+            .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+                if rect[2] > 100.0 {
+                    let cols = (rect[2] / CELL_W).floor().max(1.0) as usize;
+                    if cols != s.gallery_cols || (s.gallery_grid_w - rect[2]).abs() > 2.0 {
+                        s.gallery_cols = cols;
+                        s.gallery_grid_w = rect[2];
+                    }
+                }
+            })
             .virtual_grid(
                 s.visible_indices.len(),
                 (CELL_W, CELL_H),
@@ -386,6 +454,15 @@ fn build_sectioned_grid(s: &AppState) -> El {
         el().key("gallery-grid")
             .w_full()
             .h_fit()
+            .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+                if rect[2] > 100.0 {
+                    let cols = (rect[2] / CELL_W).floor().max(1.0) as usize;
+                    if cols != s.gallery_cols || (s.gallery_grid_w - rect[2]).abs() > 2.0 {
+                        s.gallery_cols = cols;
+                        s.gallery_grid_w = rect[2];
+                    }
+                }
+            })
             .virtual_grid_sections(
                 grid_sections,
                 (CELL_W, CELL_H),
@@ -436,6 +513,22 @@ fn build_sectioned_grid(s: &AppState) -> El {
         .py(8.0)
         .justify_start()
         .scroll(rune::ScrollSpec::default())
+        .on_scroll_offset_state(|s: &mut AppState, pos: rune::ScrollPos, tx: &mut Tx| {
+            if pos.viewport[1] > 100.0 {
+                s.gallery_viewport_h = pos.viewport[1];
+            }
+            if let Some(restore_y) = s.pending_gallery_scroll {
+                let clamped = restore_y.min(pos.max[1].max(0.0));
+                if pos.max[1] > 0.0 || restore_y <= 0.5 || (pos.offset[1] - clamped).abs() <= 1.0 {
+                    tx.scroll_to_instant("gallery-scroll", 0.0, clamped);
+                    s.gallery_scroll_y = clamped;
+                    s.pending_gallery_scroll = None;
+                }
+            } else {
+                s.gallery_scroll_y = pos.offset[1].max(0.0);
+            }
+            s.request_thumbnails_for_viewport();
+        })
         .child(grid_child)
 }
 
@@ -477,24 +570,31 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
     let show_checkbox = s.selection_mode
         || (s.compare_select_mode && !is_video && (is_selected || s.selected_keys.len() < 4));
 
-    let border_col = if is_selected {
+    let border_col = if is_active {
+        theme::accent_bright()
+    } else if is_selected {
         theme::accent()
-    } else if is_active {
-        theme::border_focus()
     } else {
         theme::border_subtle()
     };
-    let border_w = if is_selected || is_active { 2.0 } else { 1.0 };
+    let border_w = if is_active {
+        3.0
+    } else if is_selected {
+        2.5
+    } else {
+        1.0
+    };
 
     // Thumbnail visual or skeleton placeholder
     let media_el = match s.thumb_for(item) {
-        Some(px) => {
+        Some((px, baked_rot)) => {
             let mut img = el()
                 .w_full()
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fill);
-            if item.rotation_deg != 0 && !s.raw_thumbs.contains_key(&item.media_key) {
-                img = img.rotate((item.rotation_deg as f32).to_radians());
+            let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
+            if rot_delta != 0 {
+                img = img.rotate((rot_delta as f32).to_radians());
             }
             img
         }
@@ -511,8 +611,8 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
     };
 
     let mut card = el()
-        .w(CELL_W - 12.0)
-        .h(CELL_H - 12.0)
+        .w(CELL_W - 14.0)
+        .h(CELL_H - 14.0)
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(theme::bg_elevated())
@@ -637,65 +737,132 @@ fn build_tile(s: &AppState, vis_idx: usize) -> El {
         );
     }
 
-    let click_idx = vis_idx;
-    el().size(CELL_W, CELL_H)
+    // Outer halo ring on active tile makes hjkl selection unmistakable over bright photos.
+    let mut cell = el()
+        .size(CELL_W, CELL_H)
         .center()
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             let mods = tx.mods();
             if s.compare_select_mode || s.selection_mode {
                 if mods.shift {
-                    s.select_range_to(click_idx);
+                    s.select_range_to(click_idx_val(vis_idx));
                 } else {
-                    s.toggle_selection_at(click_idx);
+                    s.toggle_selection_at(click_idx_val(vis_idx));
                 }
-                s.active_index = click_idx;
+                s.active_index = vis_idx;
             } else if mods.ctrl || mods.cmd {
-                s.toggle_selection_at(click_idx);
-                s.active_index = click_idx;
+                s.toggle_selection_at(vis_idx);
+                s.active_index = vis_idx;
             } else if mods.shift {
-                s.select_range_to(click_idx);
-                s.active_index = click_idx;
+                s.select_range_to(vis_idx);
+                s.active_index = vis_idx;
             } else {
-                s.active_index = click_idx;
+                s.active_index = vis_idx;
                 s.view_mode = ViewMode::Pillarbox;
+                s.pending_filmstrip_center = true;
+                s.pending_filmstrip_instant = true;
                 s.request_active_media();
             }
-        })
-        .child(card)
+        });
+
+    if is_active {
+        let halo = el()
+            .w(CELL_W - 6.0)
+            .h(CELL_H - 6.0)
+            .radius(11.0)
+            .fill(theme::accent_halo())
+            .center()
+            .child(card);
+        cell = cell.child(halo);
+    } else {
+        cell = cell.child(card);
+    }
+    cell
+}
+
+#[inline]
+fn click_idx_val(v: usize) -> usize {
+    v
 }
 
 fn build_date_scrubber(s: &AppState) -> El {
     let mut rail = col()
         .key("date-scrubber")
-        .w(48.0)
+        .w(54.0)
         .h_full()
-        .py(12.0)
-        .gap(6.0)
+        .py(10.0)
+        .gap(4.0)
         .items_center()
+        .justify_center()
         .fill(theme::bg_surface())
         .border(1.0, theme::border_subtle());
 
-    for sec in s.sections.iter().take(18) {
+    let n = s.sections.len();
+    if n == 0 {
+        return rail;
+    }
+
+    // Evenly sample up to 22 date pills while always preserving first and last section.
+    let max_pills = 22usize;
+    let sampled: Vec<usize> = if n <= max_pills {
+        (0..n).collect()
+    } else {
+        (0..max_pills)
+            .map(|i| (i * (n - 1)) / (max_pills - 1))
+            .collect()
+    };
+    let active_sec = s.active_section_index().unwrap_or(0);
+
+    for sec_idx in sampled {
+        let sec = &s.sections[sec_idx];
         let first_idx = sec.indices.first().copied().unwrap_or(0);
-        let short = sec
-            .key
-            .chars()
-            .skip(5)
-            .collect::<String>();
+        let first_tile_key = s
+            .item_at_visible(first_idx)
+            .map(|it| format!("tile-{}", it.media_key.as_str()));
+        let is_cur = sec_idx == active_sec
+            || (n > max_pills && sec_idx.abs_diff(active_sec) <= n / (max_pills * 2));
+        let short: String = sec.key.chars().skip(5).collect();
         let dot = el()
             .key(format!("scrub-{}", sec.key))
-            .w(38.0)
-            .h(16.0)
+            .w(44.0)
+            .h(18.0)
             .radius(4.0)
             .center()
-            .fill(theme::bg_elevated())
-            .on_press(move |s: &mut AppState| {
+            .fill(if is_cur {
+                theme::accent()
+            } else {
+                theme::bg_elevated()
+            })
+            .border(
+                1.0,
+                if is_cur {
+                    theme::accent_bright()
+                } else {
+                    theme::border_subtle()
+                },
+            )
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.active_index = first_idx;
+                let target_y = s.section_scroll_y(sec_idx);
+                s.gallery_scroll_y = target_y;
+                tx.scroll_to_y("gallery-scroll", target_y);
+                if let Some(ref tk) = first_tile_key {
+                    tx.scroll_into_view_in("gallery-scroll", tk.clone());
+                }
+                s.request_thumbnails_for_viewport();
             })
             .child(
-                text(if short.is_empty() { "•".to_string() } else { short })
-                    .font(tiny_text_style())
-                    .color(theme::text_secondary()),
+                text(if short.is_empty() {
+                    "•".to_string()
+                } else {
+                    short
+                })
+                .font(tiny_text_style())
+                .color(if is_cur {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                }),
             );
         rail = rail.child(dot);
     }
@@ -735,9 +902,13 @@ fn build_empty_state(s: &AppState) -> El {
                 .fill(theme::accent())
                 .on_press(|s: &mut AppState| s.clear_filters())
                 .child(
-                    text("Clear Filters (Alt+0)")
-                        .font(theme::body_medium_style())
-                        .color(theme::text_primary()),
+                    row().gap(6.0).items_center()
+                        .child(
+                            text("Clear Filters")
+                                .font(theme::body_medium_style())
+                                .color(theme::text_primary()),
+                        )
+                        .child(theme::keycap_inline("ALT+0")),
                 ),
         );
     }
@@ -763,6 +934,32 @@ pub fn toolbar_btn(key: &'static str, label: &'static str, active: bool) -> El {
                 } else {
                     theme::text_secondary()
                 }),
+        )
+}
+
+fn toolbar_btn_keycap(key: &'static str, label: &'static str, cap: &str, active: bool) -> El {
+    el().key(key)
+        .px(8.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if active {
+            theme::bg_active()
+        } else {
+            theme::bg_elevated()
+        })
+        .border(1.0, if active { theme::accent() } else { theme::border_subtle() })
+        .child(
+            row().gap(5.0).items_center()
+                .child(
+                    text(label)
+                        .font(theme::small_style())
+                        .color(if active {
+                            theme::text_primary()
+                        } else {
+                            theme::text_secondary()
+                        }),
+                )
+                .child(theme::keycap_inline(cap)),
         )
 }
 

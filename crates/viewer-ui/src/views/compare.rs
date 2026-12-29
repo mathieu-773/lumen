@@ -77,18 +77,18 @@ fn build_pane(
 ) -> El {
     let item = s.item_by_key(key);
     let media_el = match item.and_then(|it| s.full_for(it)) {
-        Some(px) => {
+        Some((px, baked_rot)) => {
             let mut m = el()
                 .w_full()
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fit)
                 .scale(scale)
                 .offset(pan_x, pan_y);
-            if let Some(it) = item
-                && it.rotation_deg != 0
-                && !s.raw_fulls.contains_key(&it.media_key)
-            {
-                m = m.rotate((it.rotation_deg as f32).to_radians());
+            if let Some(it) = item {
+                let rot_delta = (it.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
+                if rot_delta != 0 {
+                    m = m.rotate((rot_delta as f32).to_radians());
+                }
             }
             m
         }
@@ -110,7 +110,7 @@ fn build_pane(
         .border(
             if focused { 2.5 } else { 1.0 },
             if focused {
-                theme::accent()
+                theme::accent_bright()
             } else {
                 theme::border_subtle()
             },
@@ -123,8 +123,19 @@ fn build_pane(
                 *focused_pane = pane_idx;
             }
         })
+        .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, _tx| {
+            if ev.cancelled {
+                return false;
+            }
+            s.zoom.zoom_at(1.0 + ev.delta, ev.x, ev.y);
+            true
+        })
         .on_wheel(|s: &mut AppState, ev, _tx| {
-            s.zoom.zoom_by(ev.dy);
+            if ev.precise && !ev.mods.ctrl && !ev.mods.cmd && s.zoom.scale > 1.01 {
+                s.zoom.pan_by(-ev.dx, -ev.dy);
+                return true;
+            }
+            s.zoom.zoom_by_wheel(ev.dy, ev.precise, ev.x, ev.y);
             true
         })
         .on_drag(|s: &mut AppState, drag, _tx| {
@@ -137,9 +148,32 @@ fn build_pane(
             } else if drag.phase == Phase::Move && s.zoom.scale > 1.01 {
                 s.zoom.pan_x = drag.data_xy[0] + drag.dx;
                 s.zoom.pan_y = drag.data_xy[1] + drag.dy;
+                s.zoom.clamp_pan();
             }
         })
         .child(media_el);
+
+    if s.loading_full_key.as_ref() == Some(key) {
+        pane = pane.child(
+            row()
+                .w_full()
+                .absolute(0.0, 10.0)
+                .justify_end()
+                .px(10.0)
+                .child(
+                    el().px(8.0)
+                        .py(3.0)
+                        .radius(10.0)
+                        .fill(theme::bg_hud_pill())
+                        .border(1.0, theme::border_strong())
+                        .child(
+                            text("Loading…")
+                                .font(theme::micro_style())
+                                .color(theme::accent_bright()),
+                        ),
+                ),
+        );
+    }
 
     if let Some(it) = item {
         let mut meta_pill = row()

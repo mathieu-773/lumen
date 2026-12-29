@@ -1,5 +1,6 @@
 //! Core domain types shared between `viewer-core` and `viewer-ui`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -115,6 +116,18 @@ impl HdrTransfer {
     }
 }
 
+/// Actual underlying EOTF transfer curve of a video base layer (independent of UI badge).
+/// For example, Dolby Vision Profile 8.4 uses an HLG base layer (`dv_bl_signal_compatibility_id=4`),
+/// whereas Profile 8.1 and HDR10 use PQ (SMPTE ST 2084).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseTransfer {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
+}
+
 /// Cached camera / video technical summary serialized as `exif_json` in SQLite.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExifSummary {
@@ -128,6 +141,10 @@ pub struct ExifSummary {
     pub fps: Option<f32>,
     pub video_codec: Option<String>,
     pub hdr_transfer: Option<HdrTransfer>,
+    #[serde(default)]
+    pub base_transfer: Option<BaseTransfer>,
+    #[serde(default)]
+    pub video_rotation_deg: Option<u16>,
     pub color_space: Option<String>,
 }
 
@@ -246,6 +263,30 @@ impl RejectFilter {
             Self::ShowAll => Self::HideRejected,
             Self::HideRejected => Self::RejectedOnly,
             Self::RejectedOnly => Self::ShowAll,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl SortOrder {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ascending => "↑ Oldest",
+            Self::Descending => "↓ Newest",
         }
     }
 }
@@ -394,10 +435,155 @@ pub struct CullingMutation {
     pub new_value: i64,
 }
 
+/// Rebindable keyboard actions exposed in the Keyboard Shortcuts modal and persisted in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAction {
+    ToggleFullscreen,
+    ToggleSidebars,
+    Compare,
+    Export,
+    ToggleReject,
+    ToggleFavorite,
+    RotateCw,
+    RotateCcw,
+    ToggleMute,
+    TogglePureGrid,
+    ToggleSortOrder,
+    CycleRejectFilter,
+    ToggleFavoriteFilter,
+    OpenDateFilter,
+}
+
+impl KeyAction {
+    pub const ALL: [Self; 14] = [
+        Self::ToggleFullscreen,
+        Self::ToggleSidebars,
+        Self::Compare,
+        Self::Export,
+        Self::ToggleReject,
+        Self::ToggleFavorite,
+        Self::RotateCw,
+        Self::RotateCcw,
+        Self::ToggleMute,
+        Self::TogglePureGrid,
+        Self::ToggleSortOrder,
+        Self::CycleRejectFilter,
+        Self::ToggleFavoriteFilter,
+        Self::OpenDateFilter,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToggleFullscreen => "Toggle fullscreen",
+            Self::ToggleSidebars => "Toggle filmstrip & inspector",
+            Self::Compare => "Compare mode",
+            Self::Export => "Smart export",
+            Self::ToggleReject => "Toggle reject flag",
+            Self::ToggleFavorite => "Toggle favorite flag",
+            Self::RotateCw => "Rotate 90° CW",
+            Self::RotateCcw => "Rotate 90° CCW",
+            Self::ToggleMute => "Mute / unmute video",
+            Self::TogglePureGrid => "Toggle pure grid / timeline",
+            Self::ToggleSortOrder => "Toggle oldest / newest sort",
+            Self::CycleRejectFilter => "Cycle reject filter",
+            Self::ToggleFavoriteFilter => "Filter favorites only",
+            Self::OpenDateFilter => "Date range filter",
+        }
+    }
+
+    pub fn default_binding(self) -> KeyBinding {
+        match self {
+            Self::ToggleFullscreen => KeyBinding::plain("f"),
+            Self::ToggleSidebars => KeyBinding::plain("i"),
+            Self::Compare => KeyBinding::plain("c"),
+            Self::Export => KeyBinding::plain("e"),
+            Self::ToggleReject => KeyBinding::plain("x"),
+            Self::ToggleFavorite => KeyBinding::shift("f"),
+            Self::RotateCw => KeyBinding::plain("r"),
+            Self::RotateCcw => KeyBinding::shift("r"),
+            Self::ToggleMute => KeyBinding::plain("m"),
+            Self::TogglePureGrid => KeyBinding::alt("g"),
+            Self::ToggleSortOrder => KeyBinding::alt("s"),
+            Self::CycleRejectFilter => KeyBinding::alt("x"),
+            Self::ToggleFavoriteFilter => KeyBinding::alt("f"),
+            Self::OpenDateFilter => KeyBinding::alt("d"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyBinding {
+    pub key: String,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+}
+
+impl KeyBinding {
+    pub fn plain(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+
+    pub fn shift(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            ctrl: false,
+            alt: false,
+            shift: true,
+        }
+    }
+
+    pub fn alt(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            ctrl: false,
+            alt: true,
+            shift: false,
+        }
+    }
+
+    pub fn matches(&self, key_lower: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+        self.key.eq_ignore_ascii_case(key_lower)
+            && self.ctrl == ctrl
+            && self.alt == alt
+            && self.shift == shift
+    }
+
+    /// Return individual uppercase keycap labels (e.g., `["ALT", "G"]`, `["SHIFT", "F"]`, `["X"]`).
+    pub fn keycap_parts(&self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("CTRL".to_string());
+        }
+        if self.alt {
+            parts.push("ALT".to_string());
+        }
+        if self.shift {
+            parts.push("SHIFT".to_string());
+        }
+        parts.push(match self.key.as_str() {
+            " " => "SPACE".to_string(),
+            k => k.to_ascii_uppercase(),
+        });
+        parts
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub default_include_subfolders: bool,
     pub default_grouping: TimelineGrouping,
+    #[serde(default)]
+    pub default_sort_order: SortOrder,
     pub remember_maximized: bool,
     pub ram_cache_budget_mb: u64,
     pub disk_thumb_cap_mb: u64,
@@ -408,6 +594,25 @@ pub struct AppSettings {
     pub fullscreen_hud_pill: bool,
     pub log_level: String,
     pub muted: bool,
+    #[serde(default)]
+    pub keybindings: BTreeMap<KeyAction, KeyBinding>,
+}
+
+impl AppSettings {
+    pub fn binding_for(&self, action: KeyAction) -> KeyBinding {
+        self.keybindings
+            .get(&action)
+            .cloned()
+            .unwrap_or_else(|| action.default_binding())
+    }
+
+    pub fn set_binding(&mut self, action: KeyAction, binding: KeyBinding) {
+        self.keybindings.insert(action, binding);
+    }
+
+    pub fn reset_keybindings(&mut self) {
+        self.keybindings.clear();
+    }
 }
 
 impl Default for AppSettings {
@@ -415,19 +620,22 @@ impl Default for AppSettings {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let default_workers = (cores / 4).clamp(1, 2);
+        let default_workers = (cores / 2).clamp(2, 6);
         Self {
             default_include_subfolders: true,
             default_grouping: TimelineGrouping::Day,
+            default_sort_order: SortOrder::Ascending,
             remember_maximized: true,
-            ram_cache_budget_mb: 1536, // 1.5 GB
-            disk_thumb_cap_mb: 2048,   // 2.0 GB
+            // Display-res viewer frames (~19 MB each) fit ~40 full-screen images in 768 MB.
+            ram_cache_budget_mb: 768,
+            disk_thumb_cap_mb: 2048, // 2.0 GB
             worker_threads: default_workers,
             home_timezone: None,
             auto_collapse_aspect_ratio: 1.65,
             fullscreen_hud_pill: true,
             log_level: "info".to_string(),
             muted: false,
+            keybindings: BTreeMap::new(),
         }
     }
 }

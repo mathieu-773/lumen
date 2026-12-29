@@ -3,7 +3,7 @@
 
 use rune::{El, Tx, col, el, row, text};
 use viewer_core::logging::global_log_handle;
-use viewer_core::model::{ExportFormat, TimelineGrouping, format_file_size};
+use viewer_core::model::{ExportFormat, KeyAction, SortOrder, TimelineGrouping, format_file_size};
 
 use crate::state::{AppState, Modal};
 use crate::theme;
@@ -12,7 +12,7 @@ pub fn build_modal(s: &AppState) -> Option<El> {
     let dialog = match s.modal {
         Modal::None => return None,
         Modal::Settings => build_settings_dialog(s),
-        Modal::Shortcuts => build_shortcuts_dialog(),
+        Modal::Shortcuts => build_shortcuts_dialog(s),
         Modal::Export => build_export_dialog(s),
         Modal::DateFilter => build_date_filter_dialog(s),
     };
@@ -24,7 +24,10 @@ pub fn build_modal(s: &AppState) -> Option<El> {
             .absolute(0.0, 0.0)
             .center()
             .fill(theme::bg_scrim())
-            .on_press(|s: &mut AppState| s.modal = Modal::None)
+            .on_press(|s: &mut AppState| {
+                s.recording_shortcut = None;
+                s.modal = Modal::None;
+            })
             .child(
                 el().key("modal-dialog-wrap")
                     .on_press(|_: &mut AppState| { /* stop propagation */ })
@@ -64,6 +67,31 @@ fn build_settings_dialog(s: &AppState) -> El {
                     s.apply_settings();
                 })
             })),
+        ))
+        .child(setting_row(
+            "Default sort order",
+            row()
+                .gap(4.0)
+                .child(
+                    chip("↑ Oldest", s.settings.default_sort_order == SortOrder::Ascending)
+                        .on_press(|s: &mut AppState| {
+                            s.settings.default_sort_order = SortOrder::Ascending;
+                            if s.sort_order != SortOrder::Ascending {
+                                s.toggle_sort_order();
+                            }
+                            s.apply_settings();
+                        }),
+                )
+                .child(
+                    chip("↓ Newest", s.settings.default_sort_order == SortOrder::Descending)
+                        .on_press(|s: &mut AppState| {
+                            s.settings.default_sort_order = SortOrder::Descending;
+                            if s.sort_order != SortOrder::Descending {
+                                s.toggle_sort_order();
+                            }
+                            s.apply_settings();
+                        }),
+                ),
         ))
         .child(setting_toggle(
             "set-maximized",
@@ -136,7 +164,7 @@ fn build_settings_dialog(s: &AppState) -> El {
                         .color(theme::text_primary()),
                 )
                 .child(small_btn("wrk-inc", "+").on_press(|s: &mut AppState| {
-                    s.settings.worker_threads = (s.settings.worker_threads + 1).min(4);
+                    s.settings.worker_threads = (s.settings.worker_threads + 1).min(8);
                     s.apply_settings();
                 }))
                 .child(
@@ -277,91 +305,143 @@ fn build_settings_dialog(s: &AppState) -> El {
     modal_shell("settings-modal", "Settings (Ctrl+,)", 660.0, content)
 }
 
-fn build_shortcuts_dialog() -> El {
-    let sections: &[(&str, &[(&str, &str)])] = &[
-        (
-            "Global & Views",
-            &[
-                ("Enter / Click", "Open in Pillarbox Viewer (or confirm Compare)"),
-                ("f", "Toggle True Fullscreen (returns to entry view)"),
-                ("Esc", "Dismiss modal → clear selection → step back"),
-                ("q", "Step back in Viewer/Fullscreen/Compare (no-op in Gallery)"),
-                ("Ctrl+Q", "Quit Lumen"),
-                ("i", "Toggle Filmstrip & Inspector sidebars"),
-                ("Tab / Shift+Tab", "Cycle UI focus regions / Compare panes"),
-                ("c", "Gallery: Compare Select · Viewer: Compare current+next"),
-                ("e / Ctrl+, / ?", "Smart Export · Settings · Shortcuts"),
-                ("Ctrl+Z / Ctrl+Y", "Undo / Redo culling mutation"),
-            ],
-        ),
-        (
-            "Navigation & Selection",
-            &[
-                ("h j k l / Arrows", "Navigate grid or step prev/next item"),
-                ("g / Home · G / End", "Jump to start / end of timeline"),
-                ("Space", "Gallery: multi-select · Video: play / pause"),
-                ("Ctrl+Click / Shift+Click", "Toggle item / range selection"),
-                ("Ctrl+A", "Select all visible items"),
-            ],
-        ),
-        (
-            "Culling, Zoom & Video",
-            &[
-                ("1–5 / 0", "Set / clear star rating"),
-                ("x", "Toggle non-destructive Reject flag"),
-                ("Shift+F", "Toggle Favorite flag"),
-                ("r / Shift+R", "Rotate 90° CW / CCW (DB-only)"),
-                ("Hold z", "1:1 Focus Loupe at cursor (ignores repeats & Ctrl+Z)"),
-                ("Wheel / Double-click", "Zoom image directly / reset to fit"),
-                ("m / Shift+Left/Right", "Mute audio / seek ±5 s"),
-            ],
-        ),
-        (
-            "Quick Filters",
-            &[
-                ("Alt+0", "Show All (clear filters)"),
-                ("Alt+1–5", "Filter rating >= N stars"),
-                ("Alt+x", "Cycle All → Hide Rejected → Rejected Only"),
-                ("Alt+f / Alt+d", "Favorites only / Date Range Filter"),
-                ("Alt+g", "Toggle Pure Grid (no separators) / Timeline grouping"),
-            ],
-        ),
-    ];
+fn build_shortcuts_dialog(s: &AppState) -> El {
+    let custom_header = row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .pb(2.0)
+        .child(
+            text("Click any row to record a custom shortcut")
+                .font(theme::small_style())
+                .color(theme::text_secondary())
+                .grow(1.0),
+        )
+        .child(
+            el().key("btn-reset-shortcuts")
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(theme::bg_elevated())
+                .border(1.0, theme::border_subtle())
+                .on_press(|s: &mut AppState| {
+                    s.recording_shortcut = None;
+                    s.settings.reset_keybindings();
+                    s.apply_settings();
+                    s.show_toast("Shortcuts reset to defaults", 2.0);
+                })
+                .child(
+                    text("Reset to defaults")
+                        .font(theme::small_style())
+                        .color(theme::text_secondary()),
+                ),
+        );
 
-    let mut grid = col().gap(10.0);
-    for (title, rows) in sections {
-        let mut sec = col().gap(3.0).child(section_header(title));
-        for (k, desc) in *rows {
-            sec = sec.child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .items_center()
-                    .child(
-                        el().w(180.0)
-                            .px(7.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(theme::bg_elevated())
-                            .border(1.0, theme::border_subtle())
-                            .child(
-                                text(*k)
-                                    .font(theme::micro_style())
-                                    .color(theme::text_primary()),
-                            ),
-                    )
-                    .child(
-                        text(*desc)
-                            .font(theme::small_style())
-                            .color(theme::text_secondary())
-                            .grow(1.0),
-                    ),
-            );
+    // Customizable actions panel (OpenCode card style: action label left, individual keycap boxes right)
+    let mut custom_card = col()
+        .w_full()
+        .radius(8.0)
+        .fill(theme::bg_elevated())
+        .border(1.0, theme::border_subtle());
+
+    for (i, action) in KeyAction::ALL.into_iter().enumerate() {
+        let recording = s.recording_shortcut == Some(action);
+        let parts = s.settings.binding_for(action).keycap_parts();
+        if i > 0 {
+            custom_card = custom_card.child(el().w_full().h(1.0).fill(theme::border_subtle()));
         }
-        grid = grid.child(sec);
+        let right_el = if recording {
+            el().px(8.0)
+                .py(3.0)
+                .radius(4.0)
+                .fill(theme::accent_soft())
+                .border(1.0, theme::accent_bright())
+                .child(
+                    text("Press key…")
+                        .font(theme::mono_keycap_style())
+                        .color(theme::accent_bright()),
+                )
+        } else {
+            theme::keycap_combo(&parts)
+        };
+        custom_card = custom_card.child(
+            row()
+                .key(format!("shortcut-row-{i}"))
+                .w_full()
+                .px(14.0)
+                .py(7.0)
+                .items_center()
+                .fill(if recording {
+                    theme::accent_soft()
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut AppState| {
+                    s.recording_shortcut = if s.recording_shortcut == Some(action) {
+                        None
+                    } else {
+                        Some(action)
+                    };
+                })
+                .child(
+                    text(action.label())
+                        .font(theme::body_style())
+                        .color(theme::text_primary())
+                        .grow(1.0),
+                )
+                .child(right_el),
+        );
     }
 
-    modal_shell("shortcuts-modal", "Keyboard Shortcuts (?)", 660.0, grid)
+    // Fixed navigation / system reference card
+    let fixed_rows: &[(&str, &[&str])] = &[
+        ("Navigate grid / step media", &["H", "J", "K", "L"]),
+        ("Jump to start / end", &["G", "SHIFT", "G"]),
+        ("Open viewer / confirm compare", &["ENTER"]),
+        ("Step back / dismiss modal", &["ESC"]),
+        ("Quit Lumen", &["CTRL", "Q"]),
+        ("Undo / redo", &["CTRL", "Z"]),
+        ("Hold 1:1 focus loupe", &["Z"]),
+        ("Zoom in / out / reset", &["+", "-", "CTRL", "0"]),
+        ("Rate 1–5 / clear rating", &["1..5", "0"]),
+        ("Settings / shortcuts", &["CTRL", ","]),
+    ];
+
+    let mut fixed_card = col()
+        .w_full()
+        .radius(8.0)
+        .fill(theme::bg_elevated())
+        .border(1.0, theme::border_subtle());
+    for (i, (desc, keys)) in fixed_rows.iter().enumerate() {
+        if i > 0 {
+            fixed_card = fixed_card.child(el().w_full().h(1.0).fill(theme::border_subtle()));
+        }
+        let owned: Vec<String> = keys.iter().map(|s| (*s).to_string()).collect();
+        fixed_card = fixed_card.child(
+            row()
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .items_center()
+                .child(
+                    text(*desc)
+                        .font(theme::body_style())
+                        .color(theme::text_secondary())
+                        .grow(1.0),
+                )
+                .child(theme::keycap_combo(&owned)),
+        );
+    }
+
+    let content = col()
+        .gap(12.0)
+        .child(custom_header)
+        .child(section_header("Customizable"))
+        .child(custom_card)
+        .child(section_header("Navigation & System"))
+        .child(fixed_card);
+
+    modal_shell("shortcuts-modal", "Keyboard Shortcuts", 660.0, content)
 }
 
 fn build_export_dialog(s: &AppState) -> El {

@@ -236,13 +236,20 @@ fn cities5000_geocoder_coverage_and_latency() {
         assert!(geo.has_country(cc), "missing country {cc}");
     }
 
-    assert_eq!(geo.lookup(29.5630, 106.5516).as_deref(), Some("Chongqing, CN"));
-    assert_eq!(geo.lookup(25.0330, 121.5654).as_deref(), Some("Taipei, TW"));
-    assert_eq!(geo.lookup(35.6895, 139.6917).as_deref(), Some("Tokyo, JP"));
-    assert_eq!(geo.lookup(47.3769, 8.5417).as_deref(), Some("Zuerich, CH"));
-    assert_eq!(geo.lookup(40.7128, -74.0060).as_deref(), Some("New York City, US"));
+    assert_eq!(geo.lookup(29.5630, 106.5516).as_deref(), Some("Chongqing, China"));
+    assert_eq!(geo.lookup(25.0330, 121.5654).as_deref(), Some("Taipei, Taiwan"));
+    assert_eq!(geo.lookup(35.6895, 139.6917).as_deref(), Some("Tokyo, Japan"));
+    assert_eq!(geo.lookup(47.3769, 8.5417).as_deref(), Some("Zuerich, Switzerland"));
+    assert_eq!(geo.lookup(40.7128, -74.0060).as_deref(), Some("New York City, United States"));
 
-    // Verify lookup speed well under 50 µs average (after warm-up).
+    // Population-weighted prominence checks:
+    assert_eq!(geo.lookup(31.2304, 121.4737).as_deref(), Some("Shanghai, China"));
+    assert_eq!(geo.lookup(47.4582, 8.5555).as_deref(), Some("Kloten, Switzerland"));
+    assert_eq!(geo.lookup(46.0207, 7.7491).as_deref(), Some("Zermatt, Switzerland"));
+    assert!(viewer_core::metadata::geocode::needs_location_upgrade("Huangpu, CN"));
+    assert!(!viewer_core::metadata::geocode::needs_location_upgrade("Shanghai, China"));
+
+    // Verify lookup speed well under 100 µs average (16-neighbor scoring after warm-up).
     let _ = geo.lookup(47.37, 8.54);
     let iters = 1_000;
     let start = Instant::now();
@@ -252,7 +259,7 @@ fn cities5000_geocoder_coverage_and_latency() {
         let _ = geo.lookup(lat, lon);
     }
     let avg_us = start.elapsed().as_micros() as f64 / iters as f64;
-    assert!(avg_us < 50.0, "expected < 50 us lookup, got {avg_us:.2} us");
+    assert!(avg_us < 100.0, "expected < 100 us lookup, got {avg_us:.2} us");
 }
 
 #[test]
@@ -596,11 +603,165 @@ fn synthetic_mp4_probe_keyframe_seek_and_hdr_tonemap() {
     let sought = dec.seek_keyframe(1000, false).unwrap();
     assert!(sought.is_some());
 
-    // CPU HDR10 / HLG / Dolby Vision tone-map smoke check
+    // CPU HDR10 / HLG / Dolby Vision tone-map smoke check with BT.2020 -> BT.709 matrix
     let hdr_px = vec![128u8, 128, 128, 255, 220, 180, 140, 255];
-    let sdr_pq = tonemap_cpu_fallback(&hdr_px, HdrTransfer::Hdr10);
-    let sdr_hlg = tonemap_cpu_fallback(&hdr_px, HdrTransfer::Hlg);
+    let sdr_pq = tonemap_cpu_fallback(&hdr_px, viewer_core::model::BaseTransfer::Pq, true);
+    let sdr_hlg = tonemap_cpu_fallback(&hdr_px, viewer_core::model::BaseTransfer::Hlg, true);
     assert_eq!(sdr_pq.len(), hdr_px.len());
     assert_eq!(sdr_hlg.len(), hdr_px.len());
     assert_eq!(sdr_pq[3], 255);
+}
+
+#[test]
+fn rotated_10bit_hlg_video_probe_and_upright_keyframe() {
+    let staged = PathBuf::from("/tmp/lumen-test-media/synthetic/rot_hlg_10bit.mp4");
+    if !staged.exists() {
+        eprintln!("staged rotated HLG video not present; skipping");
+        return;
+    }
+    let meta = probe_video_metadata(&staged);
+    assert_eq!(meta.base_transfer, viewer_core::model::BaseTransfer::Hlg);
+    assert_eq!(meta.rotation_deg, 90);
+    // Swapped upright dimensions for 1280x720 video rotated 90 deg
+    assert_eq!((meta.width, meta.height), (Some(720), Some(1280)));
+
+    let kf = extract_first_keyframe(&staged).unwrap();
+    assert_eq!((kf.width, kf.height), (720, 1280));
+}
+
+#[test]
+fn sqlite_batch_upsert_and_folder_query_11k() {
+    let mut store = LibraryStore::open_in_memory().unwrap();
+    let root = PathBuf::from("/media/big-library");
+    let mut batch = Vec::with_capacity(11_000);
+    for i in 0..11_000u64 {
+        let sub = if i % 2 == 0 { "day1" } else { "day2" };
+        batch.push(MediaItem {
+            media_key: MediaKey(format!("{i}_hash{i:08x}")),
+            last_known_path: root.join(sub).join(format!("IMG_{i:05}.HEIC")),
+            file_size: 4_000_000 + i,
+            media_type: MediaType::Image,
+            width: Some(4032),
+            height: Some(3024),
+            captured_utc_ms: Some(1_700_000_000_000 + (i as i64) * 1000),
+            timestamp_source: TimestampSource::Exif,
+            tz_offset_min: Some(60),
+            camera_make: Some("Xiaomi".into()),
+            camera_model: Some("Xiaomi 15".into()),
+            exif_summary: Default::default(),
+            gps_lat: None,
+            gps_lon: None,
+            location_label: None,
+            rating: 0,
+            is_favorite: false,
+            is_rejected: false,
+            rotation_deg: 0,
+            updated_at_ms: 0,
+        });
+    }
+    let t0 = Instant::now();
+    store.upsert_ingested_batch(&batch).unwrap();
+    let upsert_ms = t0.elapsed().as_millis();
+
+    let t1 = Instant::now();
+    let rows = store.list_items_under_folder(&root).unwrap();
+    let query_ms = t1.elapsed().as_millis();
+    assert_eq!(rows.len(), 11_000);
+    eprintln!("11k SQLite batch upsert={upsert_ms} ms, folder query={query_ms} ms");
+}
+
+/// Real-media benchmark against `/tmp/lumen-test-media` (run manually with `--ignored --nocapture`).
+#[test]
+#[ignore]
+fn benchmark_real_test_media() {
+    use viewer_core::decode::{DISPLAY_MAX_EDGE, decode_image_scaled};
+    use viewer_core::metadata::build_media_item;
+    use walkdir::WalkDir;
+
+    let base = PathBuf::from("/tmp/lumen-test-media");
+    assert!(base.exists(), "missing /tmp/lumen-test-media");
+    let tmp = TempDir::new().unwrap();
+    let cache = DiskThumbCache::new(tmp.path().join("thumbs"), 256);
+
+    for sub in ["xiaomi-15-images", "folio-samples"] {
+        let dir = base.join(sub);
+        if !dir.exists() {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = WalkDir::new(&dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.path().to_path_buf())
+            .collect();
+        files.sort();
+        eprintln!("\n=== {sub} ({} files) ===", files.len());
+        for p in files {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "heic" | "heif" | "jpg" | "jpeg" | "png" | "webp") {
+                continue;
+            }
+            let (key, sz) = compute_media_key(&p).unwrap();
+            let mtime_ms = fs::metadata(&p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            let df = viewer_core::ingest::DiscoveredFile {
+                path: p.clone(),
+                file_size: sz,
+                media_type: MediaType::Image,
+                mtime_ms,
+            };
+            let t_meta = Instant::now();
+            let item = build_media_item(&df, key.clone());
+            let meta_ms = t_meta.elapsed().as_secs_f64() * 1000.0;
+
+            let t_disp = Instant::now();
+            let disp = decode_image_scaled(
+                &p,
+                Some(DISPLAY_MAX_EDGE),
+                item.exif_summary.exif_orientation,
+                0,
+            )
+            .unwrap();
+            let disp_ms = t_disp.elapsed().as_secs_f64() * 1000.0;
+
+            let t_full = Instant::now();
+            let full = decode_image_scaled(&p, None, item.exif_summary.exif_orientation, 0).unwrap();
+            let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+
+            let t_thumb = Instant::now();
+            let th = get_or_generate_thumbnail(&cache, &key, &p, MediaType::Image).unwrap();
+            let thumb_ms = t_thumb.elapsed().as_secs_f64() * 1000.0;
+
+            eprintln!(
+                "  {:<32} meta={:5.1}ms dims={:?} src={:?} loc={:?} disp={}x{}({:6.1}ms) full={}x{}({:6.1}ms) th={}x{}({:5.1}ms) cs={}",
+                p.file_name().unwrap().to_string_lossy(),
+                meta_ms,
+                (item.width, item.height),
+                item.timestamp_source,
+                item.location_label,
+                disp.width,
+                disp.height,
+                disp_ms,
+                full.width,
+                full.height,
+                full_ms,
+                th.width,
+                th.height,
+                thumb_ms,
+                disp.color_space
+            );
+            // Regression assertion: Xiaomi HEICs MUST have non-null upright dimensions matching decode!
+            assert!(item.width.is_some() && item.height.is_some(), "NULL dims for {:?}", p);
+            if ext == "heic" {
+                assert_eq!((item.width, item.height), (Some(full.width), Some(full.height)));
+            }
+        }
+    }
 }

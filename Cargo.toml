@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
@@ -19,6 +19,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791c
     "full-runtime",
     "direct-vulkan",
     "uber-shaders",
+    "layer-effects",
     "text-full",
     "embedded-sans",
     "virtual-list",
@@ -74,6 +75,8 @@ opt-level = 2
 [profile.dev.package.blake3]
 opt-level = 2
 [profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.kiddo]
 opt-level = 2
 
 [profile.release]

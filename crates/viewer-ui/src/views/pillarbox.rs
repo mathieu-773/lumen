@@ -152,7 +152,14 @@ fn build_filmstrip_item(s: &AppState, vis_idx: usize) -> El {
     let active = s.active_index == vis_idx;
 
     let thumb = match s.thumb_for(item) {
-        Some(px) => el().w_full().h_full().pixels_fit(px, SurfaceFit::Fill),
+        Some((px, baked_rot)) => {
+            let mut img = el().w_full().h_full().pixels_fit(px, SurfaceFit::Fill);
+            let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
+            if rot_delta != 0 {
+                img = img.rotate((rot_delta as f32).to_radians());
+            }
+            img
+        }
         None => el().w_full().h_full().fill(theme::bg_skeleton()),
     };
 
@@ -164,7 +171,7 @@ fn build_filmstrip_item(s: &AppState, vis_idx: usize) -> El {
         .border(
             if active { 2.5 } else { 1.0 },
             if active {
-                theme::accent()
+                theme::accent_bright()
             } else {
                 theme::border_subtle()
             },
@@ -198,7 +205,12 @@ fn build_filmstrip_item(s: &AppState, vis_idx: usize) -> El {
     el().w_full()
         .h(FILM_ROW_H)
         .center()
-        .on_press(move |s: &mut AppState| s.step_to(vis_idx))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.step_to(vis_idx);
+            if let Some(it) = s.current_item() {
+                tx.scroll_center_in("filmstrip-panel", format!("fs-{}", it.media_key.as_str()));
+            }
+        })
         .child(frame)
 }
 
@@ -208,7 +220,7 @@ fn build_canvas(s: &AppState, item: &MediaItem, full_width: bool) -> El {
     let (pan_x, pan_y) = s.zoom.effective_pan();
 
     let media_inner = match s.full_for(item) {
-        Some(px) => {
+        Some((px, baked_rot)) => {
             let mut m = el()
                 .key("viewer-image")
                 .w_full()
@@ -216,8 +228,9 @@ fn build_canvas(s: &AppState, item: &MediaItem, full_width: bool) -> El {
                 .pixels_fit(px, SurfaceFit::Fit)
                 .scale(scale)
                 .offset(pan_x, pan_y);
-            if item.rotation_deg != 0 && !s.raw_fulls.contains_key(&item.media_key) {
-                m = m.rotate((item.rotation_deg as f32).to_radians());
+            let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
+            if rot_delta != 0 {
+                m = m.rotate((rot_delta as f32).to_radians());
             }
             m
         }
@@ -227,7 +240,7 @@ fn build_canvas(s: &AppState, item: &MediaItem, full_width: bool) -> El {
             .h_full()
             .center()
             .child(
-                text("Decoding…")
+                text("Loading…")
                     .font(theme::body_style())
                     .color(theme::text_muted()),
             ),
@@ -248,9 +261,30 @@ fn build_canvas(s: &AppState, item: &MediaItem, full_width: bool) -> El {
                 rune::Color::TRANSPARENT
             },
         )
-        // Direct scroll wheel zoom (no Ctrl required per §6.3)
+        .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+            if rect[2] > 100.0 && rect[3] > 100.0 {
+                s.zoom.canvas_w = rect[2];
+                s.zoom.canvas_h = rect[3];
+            }
+        })
+        // Native Wayland touchpad pinch-to-zoom (`zwp_pointer_gesture_pinch_v1`) + Ctrl+wheel
+        .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, _tx| {
+            if ev.cancelled {
+                return false;
+            }
+            let factor = 1.0 + ev.delta;
+            s.zoom.zoom_at(factor, ev.x, ev.y);
+            s.request_full_res_1to1_if_zoomed();
+            true
+        })
+        // Touchpad 2-finger pan while zoomed; proportional wheel/pinch zoom otherwise
         .on_wheel(|s: &mut AppState, ev, _tx| {
-            s.zoom.zoom_by(ev.dy);
+            if ev.precise && !ev.mods.ctrl && !ev.mods.cmd && s.zoom.scale > 1.01 {
+                s.zoom.pan_by(-ev.dx, -ev.dy);
+                return true;
+            }
+            s.zoom.zoom_by_wheel(ev.dy, ev.precise, ev.x, ev.y);
+            s.request_full_res_1to1_if_zoomed();
             true
         })
         // Track cursor position for Hold-to-Loupe (`z`)
@@ -271,9 +305,40 @@ fn build_canvas(s: &AppState, item: &MediaItem, full_width: bool) -> El {
             } else if drag.phase == Phase::Move && s.zoom.scale > 1.01 {
                 s.zoom.pan_x = drag.data_xy[0] + drag.dx;
                 s.zoom.pan_y = drag.data_xy[1] + drag.dy;
+                s.zoom.clamp_pan();
             }
         })
         .child(media_inner);
+
+    // Non-blocking loading badge while full display-res or 1:1 crop decodes in the background.
+    let show_loading = s.loading_full_key.as_ref() == Some(&item.media_key) || s.loading_1to1;
+    if show_loading {
+        let lbl = if s.loading_1to1 {
+            "Loading 1:1…"
+        } else {
+            "Loading…"
+        };
+        viewport = viewport.child(
+            row()
+                .w_full()
+                .absolute(0.0, 14.0)
+                .justify_end()
+                .px(14.0)
+                .child(
+                    el().key("viewer-loading-pill")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(12.0)
+                        .fill(theme::bg_hud_pill())
+                        .border(1.0, theme::border_strong())
+                        .child(
+                            text(lbl)
+                                .font(theme::micro_style())
+                                .color(theme::accent_bright()),
+                        ),
+                ),
+        );
+    }
 
     // Subtle loupe / zoom indicator when zoomed
     if s.zoom.loupe_active || s.zoom.scale > 1.02 {
@@ -521,9 +586,108 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
     let fav_key = item.media_key.clone();
     let rej_key = item.media_key.clone();
     let rot_key = item.media_key.clone();
+    let rej_cap = s
+        .settings
+        .binding_for(viewer_core::model::KeyAction::ToggleReject)
+        .keycap_parts()
+        .join("+");
+    let rot_cap = s
+        .settings
+        .binding_for(viewer_core::model::KeyAction::RotateCw)
+        .keycap_parts()
+        .join("+");
+
+    let mut action_row = row()
+        .gap(6.0)
+        .items_center()
+        .child(
+            el().key("insp-reject")
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(if item.is_rejected {
+                    theme::reject_soft()
+                } else {
+                    theme::bg_elevated()
+                })
+                .border(
+                    1.0,
+                    if item.is_rejected {
+                        theme::reject_red()
+                    } else {
+                        theme::border_subtle()
+                    },
+                )
+                .on_press(move |s: &mut AppState| {
+                    let cur = s.item_by_key(&rej_key).map(|i| i.is_rejected).unwrap_or(false);
+                    s.apply_culling(&rej_key, CullingField::Rejected, (!cur) as i64);
+                })
+                .child(
+                    row().gap(5.0).items_center()
+                        .child(
+                            text(if item.is_rejected {
+                                "✕ Rejected"
+                            } else {
+                                "Reject"
+                            })
+                            .font(theme::small_style())
+                            .color(if item.is_rejected {
+                                theme::reject_red()
+                            } else {
+                                theme::text_secondary()
+                            }),
+                        )
+                        .child(theme::keycap_inline(&rej_cap)),
+                ),
+        )
+        .child(
+            el().key("insp-rotate")
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(theme::bg_elevated())
+                .border(1.0, theme::border_subtle())
+                .on_press(move |s: &mut AppState| {
+                    let cur = s.item_by_key(&rot_key).map(|i| i.rotation_deg as i32).unwrap_or(0);
+                    s.apply_culling(&rot_key, CullingField::Rotation, ((cur + 90) % 360) as i64);
+                })
+                .child(
+                    row().gap(5.0).items_center()
+                        .child(
+                            text(if item.rotation_deg > 0 {
+                                format!("{}°", item.rotation_deg)
+                            } else {
+                                "Rotate".to_string()
+                            })
+                            .font(theme::small_style())
+                            .color(theme::text_secondary()),
+                        )
+                        .child(theme::keycap_inline(&rot_cap)),
+                ),
+        );
+
+    if item.rotation_deg != 0 {
+        action_row = action_row.child(
+            el().key("insp-reset-rotate")
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(theme::bg_elevated())
+                .border(1.0, theme::border_subtle())
+                .on_press(|s: &mut AppState| {
+                    s.reset_rotation_active();
+                })
+                .child(
+                    text("Reset")
+                        .font(theme::small_style())
+                        .color(theme::accent_bright()),
+                ),
+        );
+    }
+
     let culling_sec = col()
         .gap(6.0)
-        .child(section_kicker("CULLING STATUS"))
+        .child(section_kicker("STATUS"))
         .child(
             row()
                 .gap(8.0)
@@ -555,76 +719,21 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                         ),
                 ),
         )
-        .child(
-            row()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    el().key("insp-reject")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(if item.is_rejected {
-                            theme::reject_soft()
-                        } else {
-                            theme::bg_elevated()
-                        })
-                        .border(
-                            1.0,
-                            if item.is_rejected {
-                                theme::reject_red()
-                            } else {
-                                theme::border_subtle()
-                            },
-                        )
-                        .on_press(move |s: &mut AppState| {
-                            let cur = s.item_by_key(&rej_key).map(|i| i.is_rejected).unwrap_or(false);
-                            s.apply_culling(&rej_key, CullingField::Rejected, (!cur) as i64);
-                        })
-                        .child(
-                            text(if item.is_rejected {
-                                "✕ Rejected"
-                            } else {
-                                "Reject (x)"
-                            })
-                            .font(theme::small_style())
-                            .color(if item.is_rejected {
-                                theme::reject_red()
-                            } else {
-                                theme::text_secondary()
-                            }),
-                        ),
-                )
-                .child(
-                    el().key("insp-rotate")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(theme::bg_elevated())
-                        .border(1.0, theme::border_subtle())
-                        .on_press(move |s: &mut AppState| {
-                            let cur = s.item_by_key(&rot_key).map(|i| i.rotation_deg as i32).unwrap_or(0);
-                            s.apply_culling(&rot_key, CullingField::Rotation, ((cur + 90) % 360) as i64);
-                        })
-                        .child(
-                            text(if item.rotation_deg > 0 {
-                                format!("Rot {}° (r)", item.rotation_deg)
-                            } else {
-                                "Rotate (r)".to_string()
-                            })
-                            .font(theme::small_style())
-                            .color(theme::text_secondary()),
-                        ),
-                ),
-        );
+        .child(action_row);
 
-    // Camera / Technical metadata
-    let mut tech_sec = col().gap(3.0).child(section_kicker("CAMERA / TECHNICAL"));
-    let cam = [item.camera_make.as_deref(), item.camera_model.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Camera metadata
+    let mut tech_sec = col().gap(3.0).child(section_kicker("CAMERA"));
+    let cam = match (item.camera_make.as_deref(), item.camera_model.as_deref()) {
+        (Some(mk), Some(md))
+            if md.to_ascii_lowercase().starts_with(&mk.to_ascii_lowercase()) =>
+        {
+            md.to_string()
+        }
+        (Some(mk), Some(md)) => format!("{mk} {md}"),
+        (Some(mk), None) => mk.to_string(),
+        (None, Some(md)) => md.to_string(),
+        (None, None) => String::new(),
+    };
     if !cam.is_empty() {
         tech_sec = tech_sec.child(
             text(cam)
@@ -698,9 +807,13 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                 .fill(theme::bg_elevated())
                 .on_press(|s: &mut AppState| s.modal = Modal::Shortcuts)
                 .child(
-                    text("? Shortcuts")
-                        .font(theme::small_style())
-                        .color(theme::text_secondary()),
+                    row().gap(5.0).items_center()
+                        .child(theme::keycap_inline("?"))
+                        .child(
+                            text("Shortcuts")
+                                .font(theme::small_style())
+                                .color(theme::text_secondary()),
+                        ),
                 ),
         )
         .child(el().grow(1.0))

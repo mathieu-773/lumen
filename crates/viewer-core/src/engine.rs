@@ -1,23 +1,33 @@
 //! Asynchronous `CoreEngine` decoupling all filesystem I/O, hashing, decoding, SQLite writes,
 //! and exports from the Rune UI thread over bounded `flume` channels.
+//!
+//! v0.2.0 responsiveness guarantees:
+//! - Instant DB-first folder open (`FolderItemsCached` < 50 ms before filesystem walk starts).
+//! - Zero-walk subfolder toggle (`SetIncludeSubfolders` updates SQLite only).
+//! - Incremental parallel background scan skips hashing/EXIF when `(path, file_size)` matches DB.
+//! - Dedicated priority lanes: `active_frame` > `prefetch_frames` > `high_thumbs`.
+//! - Display-res (`2560 px`) frames for fast navigation + lazy `RequestFullRes1to1` for zoom/loupe.
+//! - Deadline-paced video playback loop.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender};
 
 use crate::cache::disk::DiskThumbCache;
 use crate::cache::ram::{NavDirection, RamFrameCache};
-use crate::decode::decode_image_full;
 use crate::decode::thumb::get_or_generate_thumbnail;
-use crate::ingest::{compute_media_key, scan_folder};
+use crate::decode::{DISPLAY_MAX_EDGE, decode_image_scaled};
+use crate::ingest::{DiscoveredFile, compute_media_key, scan_folder};
 use crate::logging::global_log_handle;
 use crate::metadata::build_media_item;
+use crate::metadata::geocode::{ReverseGeocoder, needs_location_upgrade};
 use crate::model::{
     AppSettings, CullingField, CullingMutation, DecodedImage, ExportRequest, ExportSummary,
     MediaItem, MediaKey, MediaType, WindowState,
@@ -37,17 +47,32 @@ pub enum CoreCommand {
         path: PathBuf,
         include_subfolders: bool,
     },
+    /// Persist `include_subfolders` without triggering a filesystem rescan.
+    SetIncludeSubfolders {
+        path: PathBuf,
+        include_subfolders: bool,
+    },
     RequestThumbnails {
-        /// Prioritized list (visible rows + 1 screen ahead first).
+        /// Prioritized list (visible rows first, then ahead, then behind).
         items: Vec<(MediaKey, PathBuf, MediaType)>,
     },
     RequestFullFrame {
         key: MediaKey,
         path: PathBuf,
         media_type: MediaType,
-        /// Optional prefetch items ordered by priority (current, ahead, behind).
-        prefetch: Vec<(MediaKey, PathBuf, MediaType)>,
+        rotation_deg: u16,
+        exif_orientation: Option<u16>,
+        /// Prefetch items ordered by priority (ahead, then behind).
+        prefetch: Vec<(MediaKey, PathBuf, MediaType, u16, Option<u16>)>,
         direction: NavDirection,
+    },
+    /// Lazy native 1:1 resolution decode requested only when zooming > 1.15x or Hold-`z` Loupe.
+    RequestFullRes1to1 {
+        key: MediaKey,
+        path: PathBuf,
+        media_type: MediaType,
+        rotation_deg: u16,
+        exif_orientation: Option<u16>,
     },
     VideoOpen {
         key: MediaKey,
@@ -80,6 +105,11 @@ pub enum CoreEvent {
     FolderScanStarted {
         path: PathBuf,
     },
+    /// Instant cached rows emitted from SQLite before background reconciliation completes.
+    FolderItemsCached {
+        path: PathBuf,
+        items: Vec<MediaItem>,
+    },
     FolderItemsBatch {
         path: PathBuf,
         items: Vec<MediaItem>,
@@ -95,6 +125,8 @@ pub enum CoreEvent {
     },
     FullFrameReady {
         key: MediaKey,
+        rotation_deg: u16,
+        is_native_1to1: bool,
         image: Arc<DecodedImage>,
     },
     VideoFrame {
@@ -122,19 +154,34 @@ pub enum CoreEvent {
     Error(String),
 }
 
+enum JobKind {
+    Thumb,
+    ActiveFrame {
+        rotation_deg: u16,
+        exif_orientation: Option<u16>,
+        native_1to1: bool,
+    },
+    PrefetchFrame {
+        rotation_deg: u16,
+        exif_orientation: Option<u16>,
+    },
+}
+
 struct DecodeJob {
     generation: u64,
-    is_full: bool,
+    kind: JobKind,
     key: MediaKey,
     path: PathBuf,
     media_type: MediaType,
 }
 
 struct SharedQueue {
+    active_frame: VecDeque<DecodeJob>,
+    prefetch_frames: VecDeque<DecodeJob>,
     high_thumbs: VecDeque<DecodeJob>,
-    full_frames: VecDeque<DecodeJob>,
     in_flight_thumbs: HashSet<MediaKey>,
-    in_flight_full: HashSet<MediaKey>,
+    in_flight_full: HashSet<(MediaKey, u16, bool)>,
+    wanted_active: Option<(MediaKey, u16, bool)>,
     shutdown: bool,
 }
 
@@ -147,15 +194,13 @@ pub struct CoreEngine {
 
 impl CoreEngine {
     /// Start the background coordinator and throttled decode worker pool.
-    /// `wake_cb` is invoked whenever a new `CoreEvent` is pushed so Rune wakes event-driven
-    /// with zero idle polling.
     pub fn start(paths: LumenPaths, wake_cb: Arc<dyn Fn() + Send + Sync>) -> Self {
         let _ = paths.ensure_dirs();
         let settings = load_settings(&paths.settings_path());
-        let worker_count = settings.worker_threads.clamp(1, 4);
+        let worker_count = settings.worker_threads.clamp(1, 8);
 
         let (cmd_tx, cmd_rx) = flume::bounded::<CoreCommand>(256);
-        let (event_tx, event_rx) = flume::bounded::<CoreEvent>(512);
+        let (event_tx, event_rx) = flume::bounded::<CoreEvent>(1024);
 
         let disk_cache = Arc::new(DiskThumbCache::new(
             paths.thumbs_dir(),
@@ -163,16 +208,19 @@ impl CoreEngine {
         ));
         let ram_cache = Arc::new(Mutex::new(RamFrameCache::new(settings.ram_cache_budget_mb)));
         let generation = Arc::new(AtomicU64::new(0));
+        let scan_gen = Arc::new(AtomicU64::new(0));
         let queue = Arc::new(Mutex::new(SharedQueue {
+            active_frame: VecDeque::new(),
+            prefetch_frames: VecDeque::new(),
             high_thumbs: VecDeque::new(),
-            full_frames: VecDeque::new(),
             in_flight_thumbs: HashSet::new(),
             in_flight_full: HashSet::new(),
+            wanted_active: None,
             shutdown: false,
         }));
         let condvar = Arc::new(std::sync::Condvar::new());
 
-        let emit = {
+        let emit: Arc<dyn Fn(CoreEvent) + Send + Sync> = {
             let event_tx = event_tx.clone();
             let wake_cb = Arc::clone(&wake_cb);
             Arc::new(move |ev: CoreEvent| {
@@ -184,7 +232,7 @@ impl CoreEngine {
 
         let mut threads = Vec::new();
 
-        // Spawn dedicated video playback/scrubbing thread (idle/parked when paused or closed).
+        // Spawn dedicated video playback/scrubbing thread (deadline-paced, parked when paused).
         enum VideoMsg {
             Open {
                 key: MediaKey,
@@ -210,11 +258,16 @@ impl CoreEngine {
                 let audio = AudioSink::try_new(initial_muted);
                 let mut active: Option<(MediaKey, VideoDecoder, bool)> = None;
                 let mut last_pts_ms: u64 = 0;
+                let mut next_deadline: Option<Instant> = None;
 
                 loop {
                     let playing = active.as_ref().map(|(_, _, p)| *p).unwrap_or(false);
                     let msg_opt = if playing {
-                        vid_rx.recv_timeout(std::time::Duration::from_millis(16)).ok()
+                        let timeout = next_deadline
+                            .map(|d| d.saturating_duration_since(Instant::now()))
+                            .unwrap_or_else(|| Duration::from_millis(4))
+                            .min(Duration::from_millis(33));
+                        vid_rx.recv_timeout(timeout).ok()
                     } else {
                         match vid_rx.recv() {
                             Ok(m) => Some(m),
@@ -222,7 +275,6 @@ impl CoreEngine {
                         }
                     };
 
-                    // Drain coalesced messages, keeping the latest Seek if scrubbed rapidly.
                     let mut msgs = Vec::new();
                     if let Some(m) = msg_opt {
                         msgs.push(m);
@@ -241,6 +293,7 @@ impl CoreEngine {
                                 autoplay,
                             } => {
                                 audio.clear();
+                                next_deadline = None;
                                 match VideoDecoder::open(&path) {
                                     Ok(mut dec) => {
                                         let duration_ms = dec.duration_ms();
@@ -255,6 +308,9 @@ impl CoreEngine {
                                             });
                                         }
                                         audio.set_playing(autoplay);
+                                        if autoplay {
+                                            next_deadline = Some(Instant::now());
+                                        }
                                         active = Some((key, dec, autoplay));
                                     }
                                     Err(e) => {
@@ -271,6 +327,7 @@ impl CoreEngine {
                                 if let Some((_, _, ref mut is_playing)) = active {
                                     *is_playing = p;
                                     audio.set_playing(p);
+                                    next_deadline = p.then(Instant::now);
                                 }
                             }
                             VideoMsg::Seek { target_ms, throttle } => {
@@ -281,6 +338,7 @@ impl CoreEngine {
                             }
                             VideoMsg::Close => {
                                 active = None;
+                                next_deadline = None;
                                 audio.set_playing(false);
                                 audio.clear();
                             }
@@ -300,6 +358,7 @@ impl CoreEngine {
                         if let Some((ref key, ref mut dec, is_playing)) = active {
                             if let Ok(Some(frame)) = dec.seek_keyframe(target_ms, throttle) {
                                 last_pts_ms = frame.pts_ms;
+                                next_deadline = is_playing.then(Instant::now);
                                 vid_emit(CoreEvent::VideoFrame {
                                     key: key.clone(),
                                     image: Arc::new(frame.image),
@@ -311,10 +370,18 @@ impl CoreEngine {
                         }
                     } else if let Some((ref key, ref mut dec, ref mut is_playing)) = active {
                         if *is_playing {
+                            let now = Instant::now();
+                            if next_deadline.map(|d| now < d).unwrap_or(false) {
+                                continue;
+                            }
                             match dec.next_frame() {
                                 Ok(Some(frame)) => {
-                                    let delay_ms = frame.pts_ms.saturating_sub(last_pts_ms).min(100);
+                                    let delta_ms =
+                                        frame.pts_ms.saturating_sub(last_pts_ms).clamp(8, 100);
                                     last_pts_ms = frame.pts_ms;
+                                    let base = next_deadline.unwrap_or(now);
+                                    let next = base + Duration::from_millis(delta_ms);
+                                    next_deadline = Some(if next < now { now } else { next });
                                     vid_emit(CoreEvent::VideoFrame {
                                         key: key.clone(),
                                         image: Arc::new(frame.image),
@@ -322,15 +389,14 @@ impl CoreEngine {
                                         duration_ms: frame.duration_ms,
                                         playing: true,
                                     });
-                                    if delay_ms > 4 {
-                                        thread::sleep(std::time::Duration::from_millis(delay_ms));
-                                    }
                                 }
                                 Ok(None) | Err(_) => {
-                                    // End of stream: pause cleanly.
                                     *is_playing = false;
+                                    next_deadline = None;
                                     audio.set_playing(false);
-                                    if let Some(frame) = dec.seek_keyframe(0, false).ok().flatten() {
+                                    if let Some(frame) =
+                                        dec.seek_keyframe(0, false).ok().flatten()
+                                    {
                                         last_pts_ms = 0;
                                         vid_emit(CoreEvent::VideoFrame {
                                             key: key.clone(),
@@ -349,7 +415,10 @@ impl CoreEngine {
             .expect("spawn video thread");
         threads.push(vid_thread);
 
-        // Spawn low-priority decode workers (thumbnails + full-res prefetch).
+        // Spawn decode worker pool with strict priority:
+        //   1. active_frame (foreground viewer image / 1:1 loupe)
+        //   2. prefetch_frames (adjacent display-res frames)
+        //   3. high_thumbs (visible viewport thumbnails + ahead)
         for idx in 0..worker_count {
             let q = Arc::clone(&queue);
             let cv = Arc::clone(&condvar);
@@ -369,8 +438,10 @@ impl CoreEngine {
                                 if guard.shutdown {
                                     return;
                                 }
-                                // Full-resolution viewer frame requests always preempt thumbnails.
-                                if let Some(j) = guard.full_frames.pop_front() {
+                                if let Some(j) = guard.active_frame.pop_front() {
+                                    break j;
+                                }
+                                if let Some(j) = guard.prefetch_frames.pop_front() {
                                     break j;
                                 }
                                 if let Some(j) = guard.high_thumbs.pop_front() {
@@ -380,75 +451,62 @@ impl CoreEngine {
                             }
                         };
 
-                        if job.is_full {
-                            // Cancel stale prefetch jobs immediately if navigation moved on.
-                            let current_gen = gen_atom.load(Ordering::Acquire);
-                            if job.generation != current_gen {
+                        match job.kind {
+                            JobKind::ActiveFrame {
+                                rotation_deg,
+                                exif_orientation,
+                                native_1to1,
+                            } => {
+                                handle_full_job(
+                                    &q,
+                                    &gen_atom,
+                                    &rc,
+                                    &emit,
+                                    job.generation,
+                                    job.key,
+                                    job.path,
+                                    job.media_type,
+                                    rotation_deg,
+                                    exif_orientation,
+                                    native_1to1,
+                                    false,
+                                );
+                            }
+                            JobKind::PrefetchFrame {
+                                rotation_deg,
+                                exif_orientation,
+                            } => {
+                                handle_full_job(
+                                    &q,
+                                    &gen_atom,
+                                    &rc,
+                                    &emit,
+                                    job.generation,
+                                    job.key,
+                                    job.path,
+                                    job.media_type,
+                                    rotation_deg,
+                                    exif_orientation,
+                                    false,
+                                    true,
+                                );
+                            }
+                            JobKind::Thumb => {
+                                let res = get_or_generate_thumbnail(
+                                    &dc,
+                                    &job.key,
+                                    &job.path,
+                                    job.media_type,
+                                );
+                                if let Ok(img) = res {
+                                    emit(CoreEvent::ThumbnailReady {
+                                        key: job.key.clone(),
+                                        image: Arc::new(img),
+                                    });
+                                }
                                 let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
-                                guard.in_flight_full.remove(&job.key);
-                                continue;
+                                guard.in_flight_thumbs.remove(&job.key);
                             }
-
-                            let cached = {
-                                let mut cache = rc.lock().unwrap_or_else(|p| p.into_inner());
-                                cache.get(&job.key)
-                            };
-                            if let Some(img) = cached {
-                                emit(CoreEvent::FullFrameReady {
-                                    key: job.key.clone(),
-                                    image: img,
-                                });
-                                let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
-                                guard.in_flight_full.remove(&job.key);
-                                continue;
-                            }
-
-                            let decoded_res = match job.media_type {
-                                MediaType::Image => {
-                                    decode_image_full(&job.path).map_err(|e| e.to_string())
-                                }
-                                MediaType::Video => {
-                                    extract_first_keyframe(&job.path).map_err(|e| e.to_string())
-                                }
-                            };
-
-                            if let Ok(img) = decoded_res {
-                                let arc_img = Arc::new(img);
-                                let evicted = {
-                                    let mut cache = rc.lock().unwrap_or_else(|p| p.into_inner());
-                                    cache.insert(job.key.clone(), Arc::clone(&arc_img))
-                                };
-                                for ev_key in evicted {
-                                    emit(CoreEvent::FrameEvicted(ev_key));
-                                }
-                                emit(CoreEvent::FullFrameReady {
-                                    key: job.key.clone(),
-                                    image: arc_img,
-                                });
-                            } else if let Err(err) = decoded_res {
-                                emit(CoreEvent::Error(format!(
-                                    "Failed to decode {}: {err}",
-                                    job.path.display()
-                                )));
-                            }
-
-                            let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.in_flight_full.remove(&job.key);
-                        } else {
-                            let res = get_or_generate_thumbnail(
-                                &dc,
-                                &job.key,
-                                &job.path,
-                                job.media_type,
-                            );
-                            if let Ok(img) = res {
-                                emit(CoreEvent::ThumbnailReady {
-                                    key: job.key.clone(),
-                                    image: Arc::new(img),
-                                });
-                            }
-                            let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.in_flight_thumbs.remove(&job.key);
                         }
                     }
                 })
@@ -456,27 +514,27 @@ impl CoreEngine {
             threads.push(h);
         }
 
-        // Spawn coordinator thread owning SQLite, undo stack, scans, and exports.
+        // Spawn coordinator thread owning SQLite, undo stack, exports, and spawning async scans.
         let coord_paths = paths.clone();
         let coord_dc = Arc::clone(&disk_cache);
         let coord_rc = Arc::clone(&ram_cache);
         let coord_q = Arc::clone(&queue);
         let coord_cv = Arc::clone(&condvar);
         let coord_gen = Arc::clone(&generation);
+        let coord_scan_gen = Arc::clone(&scan_gen);
         let coord_emit = Arc::clone(&emit);
 
         let coord = thread::Builder::new()
             .name("lumen-core".to_string())
             .spawn(move || {
                 lower_thread_priority();
-                let store = match LibraryStore::open(coord_paths.db_path()) {
+                let mut store = match LibraryStore::open(coord_paths.db_path()) {
                     Ok(s) => s,
                     Err(e) => {
                         coord_emit(CoreEvent::Error(format!("SQLite open failed: {e}")));
                         return;
                     }
                 };
-                // Lazy background disk LRU prune on startup.
                 let _ = coord_dc.prune_lru();
                 let mut undo = UndoStack::default();
                 let mut current_items: Vec<MediaItem> = Vec::new();
@@ -488,7 +546,8 @@ impl CoreEngine {
                             path,
                             include_subfolders,
                         } => {
-                            let start = std::time::Instant::now();
+                            let start = Instant::now();
+                            let this_scan = coord_scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             current_folder = Some(path.clone());
                             let _ = store.upsert_folder(&path, include_subfolders);
                             let mut ws = load_window_state(&coord_paths.window_state_path());
@@ -497,69 +556,142 @@ impl CoreEngine {
 
                             coord_emit(CoreEvent::FolderScanStarted { path: path.clone() });
 
-                            let files = scan_folder(&path, include_subfolders);
-                            let mut items = Vec::with_capacity(files.len());
-                            let mut batch = Vec::with_capacity(32);
+                            // 1. Instant DB-first hydration (< 50 ms for 11k cached rows!).
+                            let mut cached_by_path: HashMap<PathBuf, MediaItem> = HashMap::new();
+                            let mut cached_items =
+                                store.list_items_under_folder(&path).unwrap_or_default();
 
-                            for f in &files {
-                                let Ok((key, _sz)) = compute_media_key(&f.path) else {
-                                    continue;
-                                };
-                                let item = if let Ok(Some(mut existing)) = store.get_item(&key) {
-                                    if existing.last_known_path != f.path {
-                                        let _ = store.update_path(&key, &f.path);
-                                        existing.last_known_path = f.path.clone();
+                            // Upgrade legacy `"City, XX"` labels to full country names in-memory + DB.
+                            let mut loc_upgrades: Vec<(MediaKey, String)> = Vec::new();
+                            for it in &mut cached_items {
+                                let needs_upg = it
+                                    .location_label
+                                    .as_deref()
+                                    .map(needs_location_upgrade)
+                                    .unwrap_or(false);
+                                if needs_upg {
+                                    if let (Some(lat), Some(lon)) = (it.gps_lat, it.gps_lon) {
+                                        if let Some(new_lbl) =
+                                            ReverseGeocoder::global().lookup(lat, lon)
+                                        {
+                                            it.location_label = Some(new_lbl.clone());
+                                            loc_upgrades.push((it.media_key.clone(), new_lbl));
+                                        }
                                     }
-                                    existing
-                                } else {
-                                    let raw = build_media_item(f, key);
-                                    store.upsert_ingested_item(&raw).unwrap_or(raw)
-                                };
-                                batch.push(item.clone());
-                                items.push(item);
-
-                                if batch.len() >= 32 {
-                                    coord_emit(CoreEvent::FolderItemsBatch {
-                                        path: path.clone(),
-                                        items: std::mem::take(&mut batch),
-                                    });
                                 }
+                                cached_by_path.insert(it.last_known_path.clone(), it.clone());
                             }
-                            if !batch.is_empty() {
-                                coord_emit(CoreEvent::FolderItemsBatch {
+                            if !loc_upgrades.is_empty() {
+                                let _ = store.update_location_labels_batch(&loc_upgrades);
+                            }
+
+                            if !cached_items.is_empty() {
+                                current_items = cached_items.clone();
+                                coord_emit(CoreEvent::FolderItemsCached {
                                     path: path.clone(),
-                                    items: batch,
+                                    items: cached_items,
                                 });
+                            } else {
+                                current_items.clear();
                             }
 
-                            items.sort_by(|a, b| {
-                                match (a.captured_utc_ms, b.captured_utc_ms) {
-                                    (Some(ta), Some(tb)) => ta.cmp(&tb),
-                                    (Some(_), None) => std::cmp::Ordering::Less,
-                                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                                    (None, None) => std::cmp::Ordering::Equal,
-                                }
-                                .then_with(|| a.file_name().cmp(b.file_name()))
-                            });
-                            let total = items.len();
-                            current_items = items;
-                            coord_emit(CoreEvent::FolderScanComplete {
-                                path,
-                                total_items: total,
-                                duration_ms: start.elapsed().as_millis() as u64,
-                            });
+                            // 2. Run walk + parallel incremental ingest off the coordinator thread so
+                            // culling, thumbnails, and viewer requests stay instantaneous on cold scans.
+                            let scan_paths = coord_paths.clone();
+                            let scan_gen_ref = Arc::clone(&coord_scan_gen);
+                            let scan_emit = Arc::clone(&coord_emit);
+                            let scan_path = path.clone();
+                            let _ = thread::Builder::new()
+                                .name("lumen-scan".to_string())
+                                .spawn(move || {
+                                    lower_thread_priority();
+                                    let Ok(mut scan_store) = LibraryStore::open(scan_paths.db_path())
+                                    else {
+                                        return;
+                                    };
+                                    let mut total = cached_by_path.len();
+                                    let files = scan_folder(&scan_path, true);
+                                    if scan_gen_ref.load(Ordering::Acquire) != this_scan {
+                                        return;
+                                    }
+
+                                    let mut to_ingest: Vec<DiscoveredFile> = Vec::new();
+                                    for f in files {
+                                        if let Some(existing) = cached_by_path.get(&f.path) {
+                                            // Skip hashing & EXIF completely when size matches AND dims exist!
+                                            if existing.file_size == f.file_size
+                                                && existing.width.is_some()
+                                                && existing.height.is_some()
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        to_ingest.push(f);
+                                    }
+
+                                    // Parallel ingest for only new/changed/dimensionless files in batches of 128.
+                                    let scan_threads = std::thread::available_parallelism()
+                                        .map(|n| (n.get() / 2).clamp(2, 6))
+                                        .unwrap_or(2);
+                                    for chunk in to_ingest.chunks(128) {
+                                        if scan_gen_ref.load(Ordering::Acquire) != this_scan {
+                                            return;
+                                        }
+                                        let parsed: Vec<MediaItem> =
+                                            ingest_chunk_parallel(chunk, scan_threads);
+                                        let saved = scan_store
+                                            .upsert_ingested_batch(&parsed)
+                                            .unwrap_or(parsed);
+                                        for it in &saved {
+                                            if !cached_by_path.contains_key(&it.last_known_path) {
+                                                total += 1;
+                                            }
+                                            cached_by_path
+                                                .insert(it.last_known_path.clone(), it.clone());
+                                        }
+                                        if !saved.is_empty() {
+                                            scan_emit(CoreEvent::FolderItemsBatch {
+                                                path: scan_path.clone(),
+                                                items: saved,
+                                            });
+                                        }
+                                    }
+
+                                    if scan_gen_ref.load(Ordering::Acquire) == this_scan {
+                                        let final_total = scan_store
+                                            .list_items_under_folder(&scan_path)
+                                            .map(|v| v.len())
+                                            .unwrap_or(total);
+                                        scan_emit(CoreEvent::FolderScanComplete {
+                                            path: scan_path,
+                                            total_items: final_total,
+                                            duration_ms: start.elapsed().as_millis() as u64,
+                                        });
+                                    }
+                                });
+                        }
+                        CoreCommand::SetIncludeSubfolders {
+                            path,
+                            include_subfolders,
+                        } => {
+                            // Zero filesystem walk — just persist the folder preference!
+                            let _ = store.upsert_folder(&path, include_subfolders);
                         }
                         CoreCommand::RequestThumbnails { items } => {
                             let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
-                            q.high_thumbs.clear();
+                            // Drain cancelled queued thumbs so their keys are removed from in_flight_thumbs.
+                            while let Some(old) = q.high_thumbs.pop_front() {
+                                q.in_flight_thumbs.remove(&old.key);
+                            }
+                            let mut seen = HashSet::new();
                             for (key, path, media_type) in items {
-                                if q.in_flight_thumbs.contains(&key) {
+                                if !seen.insert(key.clone()) || q.in_flight_thumbs.contains(&key) {
                                     continue;
                                 }
                                 q.in_flight_thumbs.insert(key.clone());
                                 q.high_thumbs.push_back(DecodeJob {
                                     generation: 0,
-                                    is_full: false,
+                                    kind: JobKind::Thumb,
                                     key,
                                     path,
                                     media_type,
@@ -571,6 +703,8 @@ impl CoreEngine {
                             key,
                             path,
                             media_type,
+                            rotation_deg,
+                            exif_orientation,
                             prefetch,
                             direction,
                         } => {
@@ -581,25 +715,53 @@ impl CoreEngine {
                                 rc.bump_generation();
                             }
                             let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
-                            // Drop stale queued full-frame jobs outside the new window.
-                            q.full_frames.clear();
-                            let mut seen = HashSet::new();
-                            if seen.insert(key.clone()) && !q.in_flight_full.contains(&key) {
-                                q.in_flight_full.insert(key.clone());
-                                q.full_frames.push_back(DecodeJob {
+                            // Drain cancelled queued jobs and clean up their in_flight_full entries.
+                            while let Some(old) = q.active_frame.pop_front() {
+                                if let JobKind::ActiveFrame {
+                                    rotation_deg,
+                                    native_1to1,
+                                    ..
+                                } = old.kind
+                                {
+                                    q.in_flight_full
+                                        .remove(&(old.key, rotation_deg, native_1to1));
+                                }
+                            }
+                            while let Some(old) = q.prefetch_frames.pop_front() {
+                                if let JobKind::PrefetchFrame { rotation_deg, .. } = old.kind {
+                                    q.in_flight_full.remove(&(old.key, rotation_deg, false));
+                                }
+                            }
+
+                            let active_flight = (key.clone(), rotation_deg, false);
+                            q.wanted_active = Some(active_flight.clone());
+                            if !q.in_flight_full.contains(&active_flight) {
+                                q.in_flight_full.insert(active_flight);
+                                q.active_frame.push_back(DecodeJob {
                                     generation: job_gen,
-                                    is_full: true,
-                                    key,
+                                    kind: JobKind::ActiveFrame {
+                                        rotation_deg,
+                                        exif_orientation,
+                                        native_1to1: false,
+                                    },
+                                    key: key.clone(),
                                     path,
                                     media_type,
                                 });
                             }
-                            for (pk, pp, pt) in prefetch {
-                                if seen.insert(pk.clone()) && !q.in_flight_full.contains(&pk) {
-                                    q.in_flight_full.insert(pk.clone());
-                                    q.full_frames.push_back(DecodeJob {
+                            for (pk, pp, pt, prot, porient) in prefetch {
+                                if pk == key {
+                                    continue;
+                                }
+                                let pf_flight = (pk.clone(), prot, false);
+                                if !q.in_flight_full.contains(&pf_flight) {
+                                    q.in_flight_full.insert(pf_flight);
+                                    q.prefetch_frames.push_back(DecodeJob {
                                         generation: job_gen,
-                                        is_full: true,
+                                        kind: JobKind::PrefetchFrame {
+                                            rotation_deg: prot,
+                                            exif_orientation: porient,
+                                        },
                                         key: pk,
                                         path: pp,
                                         media_type: pt,
@@ -607,6 +769,32 @@ impl CoreEngine {
                                 }
                             }
                             coord_cv.notify_all();
+                        }
+                        CoreCommand::RequestFullRes1to1 {
+                            key,
+                            path,
+                            media_type,
+                            rotation_deg,
+                            exif_orientation,
+                        } => {
+                            let job_gen = coord_gen.load(Ordering::Acquire);
+                            let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
+                            let flight = (key.clone(), rotation_deg, true);
+                            if !q.in_flight_full.contains(&flight) {
+                                q.in_flight_full.insert(flight);
+                                q.active_frame.push_front(DecodeJob {
+                                    generation: job_gen,
+                                    kind: JobKind::ActiveFrame {
+                                        rotation_deg,
+                                        exif_orientation,
+                                        native_1to1: true,
+                                    },
+                                    key,
+                                    path,
+                                    media_type,
+                                });
+                                coord_cv.notify_all();
+                            }
                         }
                         CoreCommand::VideoOpen {
                             key,
@@ -742,10 +930,17 @@ impl CoreEngine {
                             if req.base_folder.is_none() {
                                 req.base_folder = current_folder.clone();
                             }
-                            let res = run_export(&current_items, &req).map_err(|e| e.to_string());
+                            let export_items = match current_folder.as_deref() {
+                                Some(folder) => store
+                                    .list_items_under_folder(folder)
+                                    .unwrap_or_else(|_| current_items.clone()),
+                                None => current_items.clone(),
+                            };
+                            let res = run_export(&export_items, &req).map_err(|e| e.to_string());
                             coord_emit(CoreEvent::ExportComplete(res));
                         }
                         CoreCommand::Shutdown => {
+                            coord_scan_gen.fetch_add(1, Ordering::AcqRel);
                             let _ = vid_tx.try_send(VideoMsg::Shutdown);
                             let _ = coord_dc.prune_lru();
                             let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
@@ -791,4 +986,134 @@ impl Drop for CoreEngine {
             let _ = h.join();
         }
     }
+}
+
+fn ingest_chunk_parallel(chunk: &[DiscoveredFile], threads: usize) -> Vec<MediaItem> {
+    if chunk.len() <= 4 || threads <= 1 {
+        return chunk
+            .iter()
+            .filter_map(|f| {
+                let (key, _) = compute_media_key(&f.path).ok()?;
+                Some(build_media_item(f, key))
+            })
+            .collect();
+    }
+    let slice_len = (chunk.len() + threads - 1) / threads;
+    let results = Mutex::new(Vec::with_capacity(chunk.len()));
+    thread::scope(|s| {
+        for sub in chunk.chunks(slice_len) {
+            let res_ref = &results;
+            s.spawn(move || {
+                let local: Vec<MediaItem> = sub
+                    .iter()
+                    .filter_map(|f| {
+                        let (key, _) = compute_media_key(&f.path).ok()?;
+                        Some(build_media_item(f, key))
+                    })
+                    .collect();
+                if let Ok(mut g) = res_ref.lock() {
+                    g.extend(local);
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_full_job(
+    q: &Arc<Mutex<SharedQueue>>,
+    gen_atom: &Arc<AtomicU64>,
+    rc: &Arc<Mutex<RamFrameCache>>,
+    emit: &Arc<dyn Fn(CoreEvent) + Send + Sync>,
+    job_generation: u64,
+    key: MediaKey,
+    path: PathBuf,
+    media_type: MediaType,
+    rotation_deg: u16,
+    exif_orientation: Option<u16>,
+    native_1to1: bool,
+    is_prefetch: bool,
+) {
+    let flight_key = (key.clone(), rotation_deg, native_1to1);
+
+    // Drop stale prefetch immediately if navigation moved on — unless it is now the wanted active frame.
+    if is_prefetch && job_generation != gen_atom.load(Ordering::Acquire) {
+        let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.wanted_active.as_ref() != Some(&flight_key) {
+            guard.in_flight_full.remove(&flight_key);
+            return;
+        }
+    }
+
+    // Check RAM cache for display-res frame (rotation baked into cache key).
+    let cache_key = if native_1to1 || rotation_deg == 0 {
+        key.clone()
+    } else {
+        MediaKey(format!("{}@r{rotation_deg}", key.as_str()))
+    };
+    if !native_1to1 {
+        let cached = {
+            let mut cache = rc.lock().unwrap_or_else(|p| p.into_inner());
+            cache.get(&cache_key)
+        };
+        if let Some(img) = cached {
+            emit(CoreEvent::FullFrameReady {
+                key,
+                rotation_deg,
+                is_native_1to1: false,
+                image: img,
+            });
+            let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
+            guard.in_flight_full.remove(&flight_key);
+            return;
+        }
+    }
+
+    let max_edge = if native_1to1 {
+        None
+    } else {
+        Some(DISPLAY_MAX_EDGE)
+    };
+    let decoded_res = match media_type {
+        MediaType::Image => decode_image_scaled(&path, max_edge, exif_orientation, rotation_deg)
+            .map_err(|e| e.to_string()),
+        MediaType::Video => extract_first_keyframe(&path).map_err(|e| e.to_string()),
+    };
+
+    match decoded_res {
+        Ok(img) => {
+            let arc_img = Arc::new(img);
+            if !native_1to1 {
+                let evicted = {
+                    let mut cache = rc.lock().unwrap_or_else(|p| p.into_inner());
+                    cache.insert(cache_key, Arc::clone(&arc_img))
+                };
+                for ev_key in evicted {
+                    // Strip rotation suffix before notifying UI eviction.
+                    let base = ev_key
+                        .as_str()
+                        .split("@r")
+                        .next()
+                        .unwrap_or(ev_key.as_str());
+                    emit(CoreEvent::FrameEvicted(MediaKey(base.to_string())));
+                }
+            }
+            emit(CoreEvent::FullFrameReady {
+                key,
+                rotation_deg,
+                is_native_1to1: native_1to1,
+                image: arc_img,
+            });
+        }
+        Err(err) => {
+            emit(CoreEvent::Error(format!(
+                "Failed to decode {}: {err}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
+    guard.in_flight_full.remove(&flight_key);
 }

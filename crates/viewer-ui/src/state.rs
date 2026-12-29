@@ -1,25 +1,25 @@
 //! Application state, view state machine, selection/filter/zoom helpers, and CoreEngine sync.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use rune::{Pixels, Tx, Waker};
 use viewer_core::cache::ram::NavDirection;
-use viewer_core::decode::orient::rotate_cw;
 use viewer_core::engine::{CoreCommand, CoreEngine, CoreEvent};
 use viewer_core::logging::global_log_handle;
 use viewer_core::metadata::timestamp::timeline_bucket;
 use viewer_core::model::{
-    AppSettings, CullingField, CullingMutation, DecodedImage, ExportFilter, ExportFormat,
-    ExportRequest, FilterState, MediaItem, MediaKey, MediaType, RejectFilter, TimelineGrouping,
-    WindowState, normalize_rotation,
+    AppSettings, CullingField, CullingMutation, ExportFilter, ExportFormat, ExportRequest,
+    FilterState, KeyAction, MediaItem, MediaKey, MediaType, RejectFilter, SortOrder,
+    TimelineGrouping, WindowState, normalize_rotation,
 };
 use viewer_core::paths::LumenPaths;
 use viewer_core::store::settings::load_settings;
 use viewer_core::store::undo::UndoStack;
 
 use crate::scenes::build_demo_dataset;
+
+const THUMB_LRU_CAP: usize = 800;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReturnView {
@@ -163,13 +163,62 @@ impl ZoomPanState {
         }
     }
 
-    pub fn zoom_by(&mut self, delta_y: f32) {
-        let factor = if delta_y < 0.0 { 1.15 } else { 1.0 / 1.15 };
-        let next = (self.scale * factor).clamp(1.0, 8.0);
-        self.scale = next;
-        if (self.scale - 1.0).abs() < 0.01 {
-            self.reset();
+    pub fn clamp_pan(&mut self) {
+        if self.scale <= 1.01 {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            return;
         }
+        let max_x = ((self.canvas_w * (self.scale - 1.0)) * 0.55).max(80.0);
+        let max_y = ((self.canvas_h * (self.scale - 1.0)) * 0.55).max(80.0);
+        self.pan_x = self.pan_x.clamp(-max_x, max_x);
+        self.pan_y = self.pan_y.clamp(-max_y, max_y);
+    }
+
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        if self.scale <= 1.01 {
+            return;
+        }
+        self.pan_x += dx;
+        self.pan_y += dy;
+        self.clamp_pan();
+    }
+
+    /// Zoom multiplicatively around a local viewport point `(local_x, local_y)`.
+    pub fn zoom_at(&mut self, factor: f32, local_x: f32, local_y: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let old_scale = self.scale.clamp(1.0, 8.0);
+        let new_scale = (old_scale * factor).clamp(1.0, 8.0);
+        if (new_scale - 1.0).abs() < 0.015 {
+            self.reset();
+            return;
+        }
+        let cx = self.canvas_w * 0.5;
+        let cy = self.canvas_h * 0.5;
+        let ratio = new_scale / old_scale;
+        // Keep the point under the cursor fixed while zooming.
+        let fx = local_x - cx;
+        let fy = local_y - cy;
+        self.pan_x = (self.pan_x - fx) * ratio + fx;
+        self.pan_y = (self.pan_y - fy) * ratio + fy;
+        self.scale = new_scale;
+        self.clamp_pan();
+    }
+
+    pub fn zoom_by_wheel(&mut self, dy: f32, precise: bool, local_x: f32, local_y: f32) {
+        if dy.abs() < 1e-4 {
+            return;
+        }
+        let factor = if precise {
+            (-dy * 0.008).clamp(-0.35, 0.35).exp()
+        } else if dy < 0.0 {
+            1.15
+        } else {
+            1.0 / 1.15
+        };
+        self.zoom_at(factor, local_x, local_y);
     }
 }
 
@@ -248,8 +297,10 @@ pub struct AppState {
     // Folder & library
     pub current_folder: Option<PathBuf>,
     pub include_subfolders: bool,
+    pub sort_order: SortOrder,
     pub scanning: bool,
     pub all_items: Vec<MediaItem>,
+    pub key_to_all_idx: HashMap<MediaKey, usize>,
     pub visible_indices: Vec<usize>,
     pub sections: Vec<TimelineSectionData>,
     pub filter: FilterState,
@@ -260,9 +311,17 @@ pub struct AppState {
     // View & navigation
     pub view_mode: ViewMode,
     pub modal: Modal,
+    pub recording_shortcut: Option<KeyAction>,
     pub active_index: usize,
     pub nav_direction: NavDirection,
     pub gallery_cols: usize,
+    pub gallery_scroll_y: f32,
+    pub gallery_viewport_h: f32,
+    pub gallery_grid_w: f32,
+    pub pending_gallery_scroll: Option<f32>,
+    pub pending_filmstrip_center: bool,
+    pub pending_filmstrip_instant: bool,
+    pub pending_scroll_active_tile: bool,
     pub gallery_focus: GalleryFocusRegion,
     pub pillarbox_focus: PillarboxFocusRegion,
 
@@ -290,11 +349,13 @@ pub struct AppState {
     pub toast: Option<ToastMessage>,
     pub hud_pill: Option<HudPill>,
 
-    // Texture caches (evicted on CoreEvent::FrameEvicted)
-    pub raw_thumbs: HashMap<MediaKey, Arc<DecodedImage>>,
-    pub raw_fulls: HashMap<MediaKey, Arc<DecodedImage>>,
-    pub thumb_pixels: HashMap<(MediaKey, u16), Pixels>,
-    pub full_pixels: HashMap<(MediaKey, u16), Pixels>,
+    // Bounded GPU texture caches (zero duplicate raw RGBA copies!)
+    pub thumb_pixels: HashMap<MediaKey, (u16, Pixels)>,
+    pub thumb_lru: VecDeque<MediaKey>,
+    pub full_pixels: HashMap<MediaKey, (u16, bool, Pixels)>,
+    pub native_1to1_key: Option<MediaKey>,
+    pub loading_full_key: Option<MediaKey>,
+    pub loading_1to1: bool,
     pub video_pixels: Option<(MediaKey, Pixels)>,
     pub disk_cache_bytes: u64,
     pub ram_cache_bytes: usize,
@@ -309,6 +370,7 @@ impl AppState {
     ) -> Self {
         let settings = load_settings(&paths.settings_path());
         let grouping = settings.default_grouping;
+        let sort_order = settings.default_sort_order;
         let last_dated_grouping = if grouping == TimelineGrouping::None {
             TimelineGrouping::Day
         } else {
@@ -316,6 +378,7 @@ impl AppState {
         };
         let include_subfolders = settings.default_include_subfolders;
         let current_folder = initial_folder.or_else(|| window_state.last_folder.clone());
+        let initial_cols = ((window_state.width - 76.0) / 224.0).floor().max(1.0) as usize;
 
         Self {
             paths,
@@ -325,8 +388,10 @@ impl AppState {
             clock_secs: 0.0,
             current_folder,
             include_subfolders,
+            sort_order,
             scanning: false,
             all_items: Vec::new(),
+            key_to_all_idx: HashMap::new(),
             visible_indices: Vec::new(),
             sections: Vec::new(),
             filter: FilterState::default(),
@@ -335,9 +400,17 @@ impl AppState {
             date_filter_ui: DateFilterUi::default(),
             view_mode: ViewMode::Gallery,
             modal: Modal::None,
+            recording_shortcut: None,
             active_index: 0,
             nav_direction: NavDirection::Forward,
-            gallery_cols: 4,
+            gallery_cols: initial_cols,
+            gallery_scroll_y: 0.0,
+            gallery_viewport_h: 760.0,
+            gallery_grid_w: 1364.0,
+            pending_gallery_scroll: None,
+            pending_filmstrip_center: false,
+            pending_filmstrip_instant: false,
+            pending_scroll_active_tile: false,
             gallery_focus: GalleryFocusRegion::Grid,
             pillarbox_focus: PillarboxFocusRegion::Canvas,
             selection_mode: false,
@@ -354,10 +427,12 @@ impl AppState {
             export_dialog: ExportDialogState::default(),
             toast: None,
             hud_pill: None,
-            raw_thumbs: HashMap::new(),
-            raw_fulls: HashMap::new(),
             thumb_pixels: HashMap::new(),
+            thumb_lru: VecDeque::new(),
             full_pixels: HashMap::new(),
+            native_1to1_key: None,
+            loading_full_key: None,
+            loading_1to1: false,
             video_pixels: None,
             disk_cache_bytes: 0,
             ram_cache_bytes: 0,
@@ -371,15 +446,20 @@ impl AppState {
         self.all_items = demo.items;
         self.current_folder = Some(PathBuf::from("/home/user/Trips/2026-10"));
         self.thumb_pixels.clear();
+        self.thumb_lru.clear();
         self.full_pixels.clear();
+        self.native_1to1_key = None;
+        self.loading_full_key = None;
+        self.loading_1to1 = false;
         for (k, px) in demo.thumbs {
-            self.thumb_pixels.insert((k, 0), px);
+            self.insert_thumb_pixels(k, 0, px);
         }
         for (k, px) in demo.fulls {
-            self.full_pixels.insert((k, 0), px);
+            self.full_pixels.insert(k, (0, true, px));
         }
         self.is_demo_mode = true;
         self.scanning = false;
+        self.sort_all_items();
         self.rebuild_visible_and_sections();
     }
 
@@ -425,28 +505,37 @@ impl AppState {
         };
 
         let mut need_rebuild = false;
+        let mut need_thumbs = false;
         for ev in events {
             changed = true;
             match ev {
                 CoreEvent::FolderScanStarted { path } => {
                     self.current_folder = Some(path);
                     self.all_items.clear();
+                    self.key_to_all_idx.clear();
                     self.visible_indices.clear();
                     self.sections.clear();
                     self.active_index = 0;
+                    self.gallery_scroll_y = 0.0;
                     self.scanning = true;
+                }
+                CoreEvent::FolderItemsCached { items, .. } => {
+                    self.all_items = items;
+                    self.sort_all_items();
+                    self.rebuild_visible_and_sections();
+                    need_thumbs = true;
                 }
                 CoreEvent::FolderItemsBatch { items, .. } => {
                     for it in items {
-                        if let Some(slot) = self
-                            .all_items
-                            .iter_mut()
-                            .find(|x| x.media_key == it.media_key)
-                        {
-                            *slot = it;
-                        } else {
-                            self.all_items.push(it);
+                        if let Some(&idx) = self.key_to_all_idx.get(&it.media_key) {
+                            if let Some(slot) = self.all_items.get_mut(idx) {
+                                *slot = it;
+                                continue;
+                            }
                         }
+                        let new_idx = self.all_items.len();
+                        self.key_to_all_idx.insert(it.media_key.clone(), new_idx);
+                        self.all_items.push(it);
                     }
                     need_rebuild = true;
                 }
@@ -458,24 +547,31 @@ impl AppState {
                     self.scanning = false;
                     self.sort_all_items();
                     need_rebuild = true;
-                    self.request_visible_thumbnails();
+                    need_thumbs = true;
                     tracing::info!(total_items, duration_ms, "folder scan complete");
                 }
                 CoreEvent::ThumbnailReady { key, image } => {
-                    let rot = self
-                        .item_by_key(&key)
-                        .map(|i| i.rotation_deg)
-                        .unwrap_or(0);
-                    self.insert_thumb_pixels(key.clone(), rot, &image);
-                    self.raw_thumbs.insert(key, image);
+                    let px = Pixels::from_rgba(image.width, image.height, image.rgba.clone());
+                    self.insert_thumb_pixels(key, 0, px);
                 }
-                CoreEvent::FullFrameReady { key, image } => {
-                    let rot = self
-                        .item_by_key(&key)
-                        .map(|i| i.rotation_deg)
-                        .unwrap_or(0);
-                    self.insert_full_pixels(key.clone(), rot, &image);
-                    self.raw_fulls.insert(key, image);
+                CoreEvent::FullFrameReady {
+                    key,
+                    rotation_deg,
+                    is_native_1to1,
+                    image,
+                } => {
+                    let px = Pixels::from_rgba(image.width, image.height, image.rgba.clone());
+                    self.full_pixels
+                        .insert(key.clone(), (rotation_deg, is_native_1to1, px));
+                    if is_native_1to1 {
+                        self.native_1to1_key = Some(key.clone());
+                        if self.loading_1to1 {
+                            self.loading_1to1 = false;
+                        }
+                    }
+                    if self.loading_full_key.as_ref() == Some(&key) {
+                        self.loading_full_key = None;
+                    }
                 }
                 CoreEvent::VideoFrame {
                     key,
@@ -486,22 +582,25 @@ impl AppState {
                 } => {
                     let px = Pixels::from_rgba(image.width, image.height, image.rgba.clone());
                     self.video_pixels = Some((key.clone(), px));
-                    self.video.active_key = Some(key);
+                    self.video.active_key = Some(key.clone());
                     self.video.pts_ms = pts_ms;
                     self.video.duration_ms = duration_ms;
                     self.video.playing = playing;
+                    if self.loading_full_key.as_ref() == Some(&key) {
+                        self.loading_full_key = None;
+                    }
                 }
                 CoreEvent::FrameEvicted(key) => {
-                    self.raw_fulls.remove(&key);
-                    self.full_pixels.retain(|(k, _), _| k != &key);
+                    self.full_pixels.remove(&key);
+                    if self.native_1to1_key.as_ref() == Some(&key) {
+                        self.native_1to1_key = None;
+                    }
                 }
                 CoreEvent::ItemUpdated(updated) => {
-                    if let Some(slot) = self
-                        .all_items
-                        .iter_mut()
-                        .find(|x| x.media_key == updated.media_key)
-                    {
-                        *slot = updated;
+                    if let Some(&idx) = self.key_to_all_idx.get(&updated.media_key) {
+                        if let Some(slot) = self.all_items.get_mut(idx) {
+                            *slot = updated;
+                        }
                     }
                     need_rebuild = true;
                 }
@@ -554,19 +653,54 @@ impl AppState {
         if need_rebuild {
             self.rebuild_visible_and_sections();
         }
+        if need_thumbs {
+            self.request_thumbnails_for_viewport();
+        }
         changed
     }
 
+    pub fn rebuild_key_index(&mut self) {
+        self.key_to_all_idx.clear();
+        self.key_to_all_idx.reserve(self.all_items.len());
+        for (i, it) in self.all_items.iter().enumerate() {
+            self.key_to_all_idx.insert(it.media_key.clone(), i);
+        }
+    }
+
     pub fn sort_all_items(&mut self) {
+        let dir = self.sort_order;
         self.all_items.sort_by(|a, b| {
-            match (a.captured_utc_ms, b.captured_utc_ms) {
+            let ord = match (a.captured_utc_ms, b.captured_utc_ms) {
                 (Some(ta), Some(tb)) => ta.cmp(&tb),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             }
-            .then_with(|| a.file_name().cmp(b.file_name()))
+            .then_with(|| a.file_name().cmp(b.file_name()));
+            match dir {
+                SortOrder::Ascending => ord,
+                SortOrder::Descending => ord.reverse(),
+            }
         });
+        self.rebuild_key_index();
+    }
+
+    pub fn toggle_sort_order(&mut self) {
+        let active_key = self.current_item().map(|i| i.media_key.clone());
+        self.sort_order = self.sort_order.toggle();
+        self.sort_all_items();
+        self.rebuild_visible_and_sections();
+        if let Some(k) = active_key {
+            if let Some(pos) = self.visible_indices.iter().position(|&idx| {
+                self.all_items
+                    .get(idx)
+                    .map(|it| it.media_key == k)
+                    .unwrap_or(false)
+            }) {
+                self.active_index = pos;
+            }
+        }
+        self.request_thumbnails_for_viewport();
     }
 
     pub fn set_grouping(&mut self, g: TimelineGrouping) {
@@ -575,6 +709,7 @@ impl AppState {
         }
         self.grouping = g;
         self.rebuild_visible_and_sections();
+        self.request_thumbnails_for_viewport();
     }
 
     pub fn toggle_pure_grid(&mut self) {
@@ -591,11 +726,24 @@ impl AppState {
     }
 
     pub fn rebuild_visible_and_sections(&mut self) {
+        let folder_filter = if !self.include_subfolders && !self.is_demo_mode {
+            self.current_folder.as_deref()
+        } else {
+            None
+        };
+
         self.visible_indices = self
             .all_items
             .iter()
             .enumerate()
-            .filter(|(_, it)| self.filter.matches(it))
+            .filter(|(_, it)| {
+                if let Some(root) = folder_filter {
+                    if it.last_known_path.parent() != Some(root) {
+                        return false;
+                    }
+                }
+                self.filter.matches(it)
+            })
             .map(|(i, _)| i)
             .collect();
 
@@ -647,65 +795,219 @@ impl AppState {
     }
 
     pub fn item_by_key(&self, key: &MediaKey) -> Option<&MediaItem> {
-        self.all_items.iter().find(|it| &it.media_key == key)
-    }
-
-    pub fn thumb_for(&self, item: &MediaItem) -> Option<&Pixels> {
-        self.thumb_pixels
-            .get(&(item.media_key.clone(), item.rotation_deg))
-            .or_else(|| self.thumb_pixels.get(&(item.media_key.clone(), 0)))
-    }
-
-    pub fn full_for(&self, item: &MediaItem) -> Option<&Pixels> {
-        if item.media_type == MediaType::Video {
-            if let Some((ref vk, ref px)) = self.video_pixels {
-                if vk == &item.media_key {
-                    return Some(px);
+        if let Some(&idx) = self.key_to_all_idx.get(key) {
+            if let Some(it) = self.all_items.get(idx) {
+                if &it.media_key == key {
+                    return Some(it);
                 }
             }
         }
-        self.full_pixels
-            .get(&(item.media_key.clone(), item.rotation_deg))
-            .or_else(|| self.full_pixels.get(&(item.media_key.clone(), 0)))
-            .or_else(|| self.thumb_for(item))
+        self.all_items.iter().find(|it| &it.media_key == key)
     }
 
-    fn insert_thumb_pixels(&mut self, key: MediaKey, rot: u16, img: &DecodedImage) {
-        let rotated = rotate_cw(img, rot);
-        let px = Pixels::from_rgba(rotated.width, rotated.height, rotated.rgba);
-        self.thumb_pixels.insert((key, rot), px);
+    /// Returns `(pixels, baked_rotation_deg)` for a thumbnail.
+    pub fn thumb_for(&self, item: &MediaItem) -> Option<(&Pixels, u16)> {
+        self.thumb_pixels
+            .get(&item.media_key)
+            .map(|(rot, px)| (px, *rot))
     }
 
-    fn insert_full_pixels(&mut self, key: MediaKey, rot: u16, img: &DecodedImage) {
-        let rotated = rotate_cw(img, rot);
-        let px = Pixels::from_rgba(rotated.width, rotated.height, rotated.rgba);
-        self.full_pixels.insert((key, rot), px);
-    }
-
-    pub fn ensure_rotated_pixels(&mut self, key: &MediaKey, rot: u16) {
-        if let Some(raw) = self.raw_thumbs.get(key).cloned() {
-            if !self.thumb_pixels.contains_key(&(key.clone(), rot)) {
-                self.insert_thumb_pixels(key.clone(), rot, &raw);
+    /// Returns `(pixels, baked_rotation_deg)` for full-res frame, falling back immediately to thumb.
+    pub fn full_for(&self, item: &MediaItem) -> Option<(&Pixels, u16)> {
+        if item.media_type == MediaType::Video {
+            if let Some((ref vk, ref px)) = self.video_pixels {
+                if vk == &item.media_key {
+                    return Some((px, 0));
+                }
             }
         }
-        if let Some(raw) = self.raw_fulls.get(key).cloned() {
-            if !self.full_pixels.contains_key(&(key.clone(), rot)) {
-                self.insert_full_pixels(key.clone(), rot, &raw);
+        if let Some((rot, _, px)) = self.full_pixels.get(&item.media_key) {
+            return Some((px, *rot));
+        }
+        self.thumb_for(item)
+    }
+
+    fn insert_thumb_pixels(&mut self, key: MediaKey, rot: u16, px: Pixels) {
+        if let Some(pos) = self.thumb_lru.iter().position(|k| k == &key) {
+            self.thumb_lru.remove(pos);
+        }
+        self.thumb_lru.push_back(key.clone());
+        self.thumb_pixels.insert(key, (rot, px));
+        while self.thumb_lru.len() > THUMB_LRU_CAP {
+            if let Some(oldest) = self.thumb_lru.pop_front() {
+                self.thumb_pixels.remove(&oldest);
             }
         }
     }
 
+    /// Compute exact scroll Y offset of section `sec_idx` matching gallery grid layout.
+    pub fn section_scroll_y(&self, sec_idx: usize) -> f32 {
+        let cols = self.gallery_cols.max(1);
+        let cell_h = 178.0f32;
+        let hdr_h = 36.0f32;
+        let mut y = 8.0f32;
+        if self.grouping == TimelineGrouping::None {
+            let first = self
+                .sections
+                .get(sec_idx)
+                .and_then(|s| s.indices.first())
+                .copied()
+                .unwrap_or(0);
+            return y + (first / cols) as f32 * cell_h;
+        }
+        for (i, sec) in self.sections.iter().enumerate() {
+            if i == sec_idx {
+                return y;
+            }
+            let rows = sec.indices.len().div_ceil(cols);
+            y += hdr_h + rows as f32 * cell_h;
+        }
+        y
+    }
+
+    /// Determine which section is currently visible near the top of the Gallery viewport.
+    pub fn active_section_index(&self) -> Option<usize> {
+        if self.sections.is_empty() {
+            return None;
+        }
+        if self.grouping == TimelineGrouping::None {
+            let cols = self.gallery_cols.max(1);
+            let cell_h = 178.0f32;
+            let top_row = ((self.gallery_scroll_y - 8.0).max(0.0) / cell_h).floor() as usize;
+            let first_vis = (top_row * cols).min(self.visible_indices.len().saturating_sub(1));
+            for (i, sec) in self.sections.iter().enumerate() {
+                if sec.indices.iter().any(|&v| v == first_vis) {
+                    return Some(i);
+                }
+            }
+            return Some(0);
+        }
+        let target_y = self.gallery_scroll_y + 40.0;
+        let mut current = 0usize;
+        for i in 0..self.sections.len() {
+            if self.section_scroll_y(i) <= target_y {
+                current = i;
+            } else {
+                break;
+            }
+        }
+        Some(current)
+    }
+
+    /// Backwards-compatible helper delegating to viewport-aware thumbnail prefetching.
     pub fn request_visible_thumbnails(&self) {
+        self.request_thumbnails_for_viewport();
+    }
+
+    /// Request thumbnails for the currently scrolled viewport first, then 2 screens ahead, 1 behind.
+    pub fn request_thumbnails_for_viewport(&self) {
         let Some(ref eng) = self.engine else { return };
-        let items: Vec<(MediaKey, PathBuf, MediaType)> = self
-            .visible_indices
-            .iter()
-            .take(80)
-            .filter_map(|&idx| {
-                let it = self.all_items.get(idx)?;
-                Some((it.media_key.clone(), it.last_known_path.clone(), it.media_type))
-            })
-            .collect();
+        if self.visible_indices.is_empty() {
+            return;
+        }
+        let cols = self.gallery_cols.max(1);
+        let cell_h = 178.0f32;
+        let hdr_h = 36.0f32;
+        let view_top = self.gallery_scroll_y.max(0.0);
+        let view_h = self.gallery_viewport_h.max(400.0);
+        let view_bot = view_top + view_h;
+        let ahead_bot = view_bot + view_h * 2.0;
+        let behind_top = (view_top - view_h).max(0.0);
+
+        let mut visible_req = Vec::new();
+        let mut ahead_req = Vec::new();
+        let mut behind_req = Vec::new();
+
+        let push_if_missing = |vis_idx: usize, bucket: &mut Vec<(MediaKey, PathBuf, MediaType)>| {
+            if let Some(it) = self.item_at_visible(vis_idx) {
+                if !self.thumb_pixels.contains_key(&it.media_key) {
+                    bucket.push((
+                        it.media_key.clone(),
+                        it.last_known_path.clone(),
+                        it.media_type,
+                    ));
+                }
+            }
+        };
+
+        if self.grouping == TimelineGrouping::None {
+            let total = self.visible_indices.len();
+            let total_rows = total.div_ceil(cols);
+            for r in 0..total_rows {
+                let y0 = 8.0 + r as f32 * cell_h;
+                let y1 = y0 + cell_h;
+                if y1 < behind_top || y0 > ahead_bot {
+                    continue;
+                }
+                let start = r * cols;
+                let end = (start + cols).min(total);
+                for vis_idx in start..end {
+                    if y1 >= view_top && y0 <= view_bot {
+                        push_if_missing(vis_idx, &mut visible_req);
+                    } else if y0 > view_bot {
+                        push_if_missing(vis_idx, &mut ahead_req);
+                    } else {
+                        push_if_missing(vis_idx, &mut behind_req);
+                    }
+                }
+            }
+        } else {
+            let mut y = 8.0f32;
+            for sec in &self.sections {
+                let rows = sec.indices.len().div_ceil(cols);
+                let sec_y0 = y;
+                let sec_y1 = y + hdr_h + rows as f32 * cell_h;
+                if sec_y1 >= behind_top && sec_y0 <= ahead_bot {
+                    for r in 0..rows {
+                        let ry0 = y + hdr_h + r as f32 * cell_h;
+                        let ry1 = ry0 + cell_h;
+                        if ry1 < behind_top || ry0 > ahead_bot {
+                            continue;
+                        }
+                        let start = r * cols;
+                        let end = (start + cols).min(sec.indices.len());
+                        for &vis_idx in &sec.indices[start..end] {
+                            if ry1 >= view_top && ry0 <= view_bot {
+                                push_if_missing(vis_idx, &mut visible_req);
+                            } else if ry0 > view_bot {
+                                push_if_missing(vis_idx, &mut ahead_req);
+                            } else {
+                                push_if_missing(vis_idx, &mut behind_req);
+                            }
+                        }
+                    }
+                }
+                y = sec_y1;
+            }
+        }
+
+        visible_req.extend(ahead_req);
+        visible_req.extend(behind_req);
+        visible_req.truncate(160);
+        if !visible_req.is_empty() {
+            eng.send(CoreCommand::RequestThumbnails { items: visible_req });
+        }
+    }
+
+    pub fn request_filmstrip_thumbnails(&self) {
+        let Some(ref eng) = self.engine else { return };
+        if self.visible_indices.is_empty() {
+            return;
+        }
+        let lo = self.active_index.saturating_sub(12);
+        let hi = (self.active_index + 16).min(self.visible_indices.len());
+        let mut items = Vec::new();
+        for vis_idx in lo..hi {
+            if let Some(it) = self.item_at_visible(vis_idx) {
+                if !self.thumb_pixels.contains_key(&it.media_key) {
+                    items.push((
+                        it.media_key.clone(),
+                        it.last_known_path.clone(),
+                        it.media_type,
+                    ));
+                }
+            }
+        }
         if !items.is_empty() {
             eng.send(CoreCommand::RequestThumbnails { items });
         }
@@ -713,10 +1015,23 @@ impl AppState {
 
     pub fn request_active_media(&mut self) {
         self.zoom.reset();
+        self.loading_1to1 = false;
         let Some(item) = self.current_item().cloned() else {
+            self.loading_full_key = None;
             return;
         };
         if let Some(ref eng) = self.engine {
+            let have_matching = self
+                .full_pixels
+                .get(&item.media_key)
+                .map(|(rot, _, _)| *rot == item.rotation_deg)
+                .unwrap_or(false);
+            self.loading_full_key = if have_matching {
+                None
+            } else {
+                Some(item.media_key.clone())
+            };
+
             if item.media_type == MediaType::Video {
                 eng.send(CoreCommand::VideoOpen {
                     key: item.media_key.clone(),
@@ -729,25 +1044,68 @@ impl AppState {
             let win = self
                 .nav_direction
                 .prefetch_window(self.active_index, self.visible_indices.len());
-            let prefetch: Vec<(MediaKey, PathBuf, MediaType)> = win
+            let prefetch: Vec<(MediaKey, PathBuf, MediaType, u16, Option<u16>)> = win
                 .into_iter()
                 .filter_map(|vi| {
                     let it = self.item_at_visible(vi)?;
-                    Some((it.media_key.clone(), it.last_known_path.clone(), it.media_type))
+                    Some((
+                        it.media_key.clone(),
+                        it.last_known_path.clone(),
+                        it.media_type,
+                        it.rotation_deg,
+                        it.exif_summary.exif_orientation,
+                    ))
                 })
                 .collect();
             eng.send(CoreCommand::RequestFullFrame {
                 key: item.media_key,
                 path: item.last_known_path,
                 media_type: item.media_type,
+                rotation_deg: item.rotation_deg,
+                exif_orientation: item.exif_summary.exif_orientation,
                 prefetch,
                 direction: self.nav_direction,
             });
+            self.request_filmstrip_thumbnails();
         } else if item.media_type == MediaType::Video {
             self.video.active_key = Some(item.media_key);
             self.video.duration_ms = item.exif_summary.duration_ms.unwrap_or(14_000);
             self.video.pts_ms = 0;
             self.video.playing = false;
+        }
+    }
+
+    /// Lazily trigger native 1:1 full-resolution decode when zooming > 1.15x or holding `z` loupe.
+    pub fn request_full_res_1to1_if_zoomed(&mut self) {
+        if !(self.zoom.loupe_active || self.zoom.scale > 1.15) {
+            return;
+        }
+        let Some(item) = self.current_item().cloned() else {
+            return;
+        };
+        if item.media_type != MediaType::Image {
+            return;
+        }
+        if self.native_1to1_key.as_ref() == Some(&item.media_key) {
+            return;
+        }
+        if let Some((rot, true, _)) = self.full_pixels.get(&item.media_key) {
+            if *rot == item.rotation_deg {
+                self.native_1to1_key = Some(item.media_key);
+                return;
+            }
+        }
+        if let Some(ref eng) = self.engine {
+            if !self.loading_1to1 {
+                self.loading_1to1 = true;
+                eng.send(CoreCommand::RequestFullRes1to1 {
+                    key: item.media_key,
+                    path: item.last_known_path,
+                    media_type: item.media_type,
+                    rotation_deg: item.rotation_deg,
+                    exif_orientation: item.exif_summary.exif_orientation,
+                });
+            }
         }
     }
 
@@ -812,7 +1170,9 @@ impl AppState {
                 self.temp_overlay_sidebars_for = None;
             }
         }
-        self.request_active_media();
+        if !matches!(self.view_mode, ViewMode::Gallery) {
+            self.request_active_media();
+        }
         if matches!(self.view_mode, ViewMode::Fullscreen { .. }) && self.settings.fullscreen_hud_pill {
             if let Some(it) = self.current_item() {
                 let text = format!(
@@ -838,6 +1198,54 @@ impl AppState {
         self.step_to(target);
     }
 
+    /// Column-aligned 2D vertical navigation across both Pure Grid and variable-length sections.
+    /// Moving down/up from row N lands on the same column (clamped to row length) of row N±1,
+    /// cleanly crossing day/week/month/year headers without jumping around randomly.
+    pub fn step_grid_vertical(&mut self, delta_rows: isize) {
+        if self.visible_indices.is_empty() || delta_rows == 0 {
+            return;
+        }
+        let cols = self.gallery_cols.max(1);
+
+        if self.grouping == TimelineGrouping::None {
+            let total = self.visible_indices.len();
+            let total_rows = total.div_ceil(cols);
+            let cur_row = self.active_index / cols;
+            let cur_col = self.active_index % cols;
+            let next_row = (cur_row as isize + delta_rows)
+                .clamp(0, (total_rows as isize) - 1) as usize;
+            let row_start = next_row * cols;
+            let row_end = (row_start + cols).min(total);
+            let target = (row_start + cur_col).min(row_end - 1);
+            self.step_to(target);
+            self.pending_scroll_active_tile = true;
+            return;
+        }
+
+        // Compact flat row list storing exact `vis_pos` values for current target row.
+        let mut rows: Vec<&[usize]> = Vec::new();
+        let mut found: Option<(usize, usize)> = None;
+        for sec in &self.sections {
+            for chunk in sec.indices.chunks(cols) {
+                let r_idx = rows.len();
+                if let Some(c) = chunk.iter().position(|&v| v == self.active_index) {
+                    found = Some((r_idx, c));
+                }
+                rows.push(chunk);
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let (cur_r, cur_c) = found.unwrap_or((0, 0));
+        let next_r = (cur_r as isize + delta_rows)
+            .clamp(0, (rows.len() as isize) - 1) as usize;
+        let target_row = rows[next_r];
+        let target = target_row[cur_c.min(target_row.len() - 1)];
+        self.step_to(target);
+        self.pending_scroll_active_tile = true;
+    }
+
     /// Return the target `MediaKey` for culling actions (focused Compare pane or active item).
     pub fn active_culling_key(&self) -> Option<MediaKey> {
         match &self.view_mode {
@@ -849,7 +1257,13 @@ impl AppState {
     }
 
     pub fn apply_culling(&mut self, key: &MediaKey, field: CullingField, new_value: i64) {
-        let Some(pos) = self.all_items.iter().position(|it| &it.media_key == key) else {
+        let pos = self
+            .key_to_all_idx
+            .get(key)
+            .copied()
+            .filter(|&i| self.all_items.get(i).map(|it| &it.media_key == key).unwrap_or(false))
+            .or_else(|| self.all_items.iter().position(|it| &it.media_key == key));
+        let Some(pos) = pos else {
             return;
         };
         let old_value = match field {
@@ -867,14 +1281,13 @@ impl AppState {
             return;
         }
 
-        // Update local state immediately for snappy UI response.
+        // Update local state immediately for snappy UI response (rotation applied via GPU delta).
         match field {
             CullingField::Rating => self.all_items[pos].rating = norm_new as u8,
             CullingField::Favorite => self.all_items[pos].is_favorite = norm_new != 0,
             CullingField::Rejected => self.all_items[pos].is_rejected = norm_new != 0,
             CullingField::Rotation => {
                 self.all_items[pos].rotation_deg = norm_new as u16;
-                self.ensure_rotated_pixels(key, norm_new as u16);
             }
         }
 
@@ -930,6 +1343,12 @@ impl AppState {
             let cur = self.item_by_key(&key).map(|i| i.rotation_deg as i32).unwrap_or(0);
             let next = normalize_rotation(cur + delta_deg) as i64;
             self.apply_culling(&key, CullingField::Rotation, next);
+        }
+    }
+
+    pub fn reset_rotation_active(&mut self) {
+        if let Some(key) = self.active_culling_key() {
+            self.apply_culling(&key, CullingField::Rotation, 0);
         }
     }
 
@@ -1081,6 +1500,27 @@ impl AppState {
         };
     }
 
+    fn return_to_view(&mut self, return_to: ReturnView, tx: &mut Tx) {
+        match return_to {
+            ReturnView::Gallery => {
+                self.view_mode = ViewMode::Gallery;
+                self.pending_gallery_scroll = Some(self.gallery_scroll_y);
+                tx.scroll_to_instant("gallery-scroll", 0.0, self.gallery_scroll_y);
+            }
+            ReturnView::Pillarbox => {
+                self.view_mode = ViewMode::Pillarbox;
+                self.pending_filmstrip_center = true;
+                self.pending_filmstrip_instant = true;
+                if let Some(it) = self.current_item() {
+                    tx.scroll_center_in_instant(
+                        "filmstrip-panel",
+                        format!("fs-{}", it.media_key.as_str()),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn toggle_fullscreen(&mut self, tx: &mut Tx) {
         match self.view_mode.clone() {
             ViewMode::Gallery => {
@@ -1098,16 +1538,10 @@ impl AppState {
             }
             ViewMode::Fullscreen { return_to } => {
                 tx.set_full_screen(false);
-                self.view_mode = match return_to {
-                    ReturnView::Gallery => ViewMode::Gallery,
-                    ReturnView::Pillarbox => ViewMode::Pillarbox,
-                };
+                self.return_to_view(return_to, tx);
             }
             ViewMode::Compare { return_to, .. } => {
-                self.view_mode = match return_to {
-                    ReturnView::Gallery => ViewMode::Gallery,
-                    ReturnView::Pillarbox => ViewMode::Pillarbox,
-                };
+                self.return_to_view(return_to, tx);
             }
         }
     }
@@ -1123,22 +1557,16 @@ impl AppState {
                 }
                 self.video.playing = false;
                 self.zoom.reset();
-                self.view_mode = ViewMode::Gallery;
+                self.return_to_view(ReturnView::Gallery, tx);
             }
             ViewMode::Fullscreen { return_to } => {
                 tx.set_full_screen(false);
                 self.zoom.reset();
-                self.view_mode = match return_to {
-                    ReturnView::Gallery => ViewMode::Gallery,
-                    ReturnView::Pillarbox => ViewMode::Pillarbox,
-                };
+                self.return_to_view(return_to, tx);
             }
             ViewMode::Compare { return_to, .. } => {
                 self.zoom.reset();
-                self.view_mode = match return_to {
-                    ReturnView::Gallery => ViewMode::Gallery,
-                    ReturnView::Pillarbox => ViewMode::Pillarbox,
-                };
+                self.return_to_view(return_to, tx);
             }
         }
     }
@@ -1149,6 +1577,8 @@ impl AppState {
         self.compare_select_mode = false;
         self.selection_mode = false;
         self.active_index = 0;
+        self.gallery_scroll_y = 0.0;
+        self.pending_gallery_scroll = None;
         self.scanning = true;
         if let Some(ref eng) = self.engine {
             eng.send(CoreCommand::OpenFolder {
@@ -1158,10 +1588,16 @@ impl AppState {
         }
     }
 
+    /// Zero-walk subfolder toggle: filters already-loaded recursive index in-memory and persists flag.
     pub fn toggle_subfolders(&mut self) {
         self.include_subfolders = !self.include_subfolders;
-        if let Some(folder) = self.current_folder.clone() {
-            self.open_folder(folder);
+        self.rebuild_visible_and_sections();
+        self.request_thumbnails_for_viewport();
+        if let (Some(eng), Some(folder)) = (&self.engine, self.current_folder.clone()) {
+            eng.send(CoreCommand::SetIncludeSubfolders {
+                path: folder,
+                include_subfolders: self.include_subfolders,
+            });
         }
     }
 

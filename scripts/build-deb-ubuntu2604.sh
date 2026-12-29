@@ -10,7 +10,7 @@ set -euo pipefail
 # On success, prints only a short summary. On failure, prints the last 40 lines of the log.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.0"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n1)"
 PKG_REV="1"
 ARCH="amd64"
 PROFILE="dist"
@@ -44,7 +44,7 @@ done
 
 OUT_DIR="${REPO_ROOT}/dist"
 LOG_FILE="${OUT_DIR}/build-deb.log"
-DEB_NAME="lumen_${VERSION}-${PKG_REV}_ubuntu26.04_${ARCH}.deb"
+DEB_NAME="lumen_${VERSION}-${PKG_REV}_${ARCH}.deb"
 DOCKERFILE="${REPO_ROOT}/packaging/Dockerfile.ubuntu2604-builder"
 IMAGE_HASH="$(sha256sum "${DOCKERFILE}" | cut -c1-12)"
 BUILDER_IMAGE="lumen-builder:ubuntu26.04-${IMAGE_HASH}"
@@ -127,7 +127,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
 Depends: ${SHLIBS}, libvulkan1, libxkbcommon0, libwayland-client0, libxkbcommon-x11-0
-Recommends: libheif-plugin-libde265, libheif-plugin-dav1d, libheif-plugin-aomdec, mesa-vulkan-drivers, mesa-va-drivers
+Recommends: libheif-plugin-ffmpegdec, libheif-plugin-libde265, libheif-plugin-dav1d, libheif-plugin-aomdec, mesa-vulkan-drivers, mesa-va-drivers
 Maintainer: Lumen Developers <noreply@example.com>
 Homepage: https://github.com/mathieu-773/lumen
 Description: Fast, keyboard-first, non-destructive Linux photo & video viewer

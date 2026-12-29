@@ -1,5 +1,6 @@
 //! Video metadata probing via `ffmpeg-next` plus lightweight ISO BMFF atom scan for
-//! QuickTime creation dates, GPS ISO-6709 coordinates, and Dolby Vision/HDR transfer detection.
+//! QuickTime creation dates, GPS ISO-6709 coordinates, `DisplayMatrix` rotation, and
+//! Dolby Vision/HDR base-layer transfer detection.
 
 use std::path::Path;
 
@@ -7,22 +8,41 @@ use chrono::NaiveDateTime;
 use ffmpeg_next as ffmpeg;
 
 use crate::metadata::timestamp::parse_iso8601_datetime;
-use crate::model::HdrTransfer;
+use crate::model::{BaseTransfer, HdrTransfer, normalize_rotation};
 
 #[derive(Debug, Clone, Default)]
 pub struct VideoMeta {
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub rotation_deg: u16,
     pub duration_ms: Option<u64>,
     pub fps: Option<f32>,
     pub video_codec: Option<String>,
     pub hdr_transfer: HdrTransfer,
+    pub base_transfer: BaseTransfer,
     pub captured_local: Option<NaiveDateTime>,
     pub tz_offset_min: Option<i32>,
     pub gps_lat: Option<f64>,
     pub gps_lon: Option<f64>,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
+}
+
+/// Extract clockwise rotation in `{0, 90, 180, 270}` from a video stream's `DISPLAYMATRIX` side data.
+pub fn stream_display_rotation_cw(stream: &ffmpeg::format::stream::Stream<'_>) -> u16 {
+    for sd in stream.side_data() {
+        if sd.kind() == ffmpeg::packet::side_data::Type::DisplayMatrix && sd.data().len() >= 36 {
+            // `av_display_rotation_get` returns counter-clockwise angle in degrees (or NaN).
+            let angle_ccw = unsafe {
+                ffmpeg::ffi::av_display_rotation_get(sd.data().as_ptr() as *const i32)
+            };
+            if angle_ccw.is_finite() {
+                let cw = (-angle_ccw).round() as i32;
+                return normalize_rotation(cw);
+            }
+        }
+    }
+    0
 }
 
 /// Probe metadata of an `.mp4` or `.mov` video file.
@@ -36,7 +56,6 @@ pub fn probe_video_metadata(path: &Path) -> VideoMeta {
             meta.duration_ms = Some((duration_us as u64) / 1000);
         }
 
-        // Container metadata tags
         let container_meta = ictx.metadata();
         for key in [
             "com.apple.quicktime.creationdate",
@@ -75,6 +94,7 @@ pub fn probe_video_metadata(path: &Path) -> VideoMeta {
 
         if let Some(stream) = ictx.streams().best(ffmpeg::media::Type::Video) {
             let params = stream.parameters();
+            let mut trc_base = BaseTransfer::Sdr;
             if let Ok(dec) = ffmpeg::codec::context::Context::from_parameters(params) {
                 if let Ok(video) = dec.decoder().video() {
                     let w = video.width();
@@ -84,11 +104,28 @@ pub fn probe_video_metadata(path: &Path) -> VideoMeta {
                         meta.height = Some(h);
                     }
                     let trc = video.color_transfer_characteristic();
-                    meta.hdr_transfer = match trc {
-                        ffmpeg::color::TransferCharacteristic::SMPTE2084 => HdrTransfer::Hdr10,
-                        ffmpeg::color::TransferCharacteristic::ARIB_STD_B67 => HdrTransfer::Hlg,
-                        _ => HdrTransfer::Sdr,
+                    trc_base = match trc {
+                        ffmpeg::color::TransferCharacteristic::SMPTE2084 => BaseTransfer::Pq,
+                        ffmpeg::color::TransferCharacteristic::ARIB_STD_B67 => BaseTransfer::Hlg,
+                        _ => BaseTransfer::Sdr,
                     };
+                }
+            }
+
+            meta.base_transfer = trc_base;
+            meta.hdr_transfer = match trc_base {
+                BaseTransfer::Pq => HdrTransfer::Hdr10,
+                BaseTransfer::Hlg => HdrTransfer::Hlg,
+                BaseTransfer::Sdr => HdrTransfer::Sdr,
+            };
+
+            // Extract container DisplayMatrix rotation (fixes sideways portrait Xiaomi/Fuji videos).
+            let rot = stream_display_rotation_cw(&stream);
+            meta.rotation_deg = rot;
+            if rot % 180 == 90 {
+                if let (Some(w), Some(h)) = (meta.width, meta.height) {
+                    meta.width = Some(h);
+                    meta.height = Some(w);
                 }
             }
 
@@ -109,24 +146,41 @@ pub fn probe_video_metadata(path: &Path) -> VideoMeta {
                 }
             }
 
-            // Detect Dolby Vision from stream side data (`AV_PKT_DATA_DOVI_CONF` = 25).
+            // Detect Dolby Vision from stream side data (`AV_PKT_DATA_DOVI_CONF`).
+            // Keep base_transfer accurately mapped to HLG (P8.4) vs PQ (P8.1/P5/P7)!
             for sd in stream.side_data() {
                 if sd.kind() == ffmpeg::packet::side_data::Type::DOVI_CONF {
                     meta.hdr_transfer = HdrTransfer::DolbyVision;
+                    if meta.base_transfer == BaseTransfer::Sdr {
+                        meta.base_transfer = dovi_base_transfer_from_conf(sd.data());
+                    }
                     break;
                 }
             }
         }
     }
 
-    // Lightweight check for `dvcC` / `dvvC` box signature in case older ffmpeg didn't tag side data.
-    if meta.hdr_transfer != HdrTransfer::DolbyVision {
-        if has_dovi_box_signature(path) {
-            meta.hdr_transfer = HdrTransfer::DolbyVision;
-        }
+    if meta.hdr_transfer != HdrTransfer::DolbyVision && has_dovi_box_signature(path) {
+        meta.hdr_transfer = HdrTransfer::DolbyVision;
     }
 
     meta
+}
+
+/// Infer base-layer transfer from `AVDOVIDecoderConfigurationRecord` bytes when FFmpeg stream
+/// transfer metadata wasn't populated (`dv_bl_signal_compatibility_id` is in the low 4 bits of
+/// byte 4 per Dolby Vision Streams within ISO BMFF spec: 4 = HLG, 1 = HDR10/PQ).
+pub fn dovi_base_transfer_from_conf(data: &[u8]) -> BaseTransfer {
+    if data.len() >= 5 {
+        let compat = data[4] & 0x0F;
+        if compat == 4 {
+            return BaseTransfer::Hlg;
+        }
+        if compat == 1 || compat == 2 {
+            return BaseTransfer::Pq;
+        }
+    }
+    BaseTransfer::Pq
 }
 
 fn friendly_codec_name(id: ffmpeg::codec::Id) -> String {

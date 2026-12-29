@@ -1,10 +1,13 @@
 //! ICC color profile transformation (e.g., Display P3 -> sRGB) using `lcms2`.
+//! Uses a small row-strip scratch buffer instead of allocating a duplicate full-frame RGBA buffer.
 
 use std::path::Path;
 
 use lcms2::{Intent, PixelFormat, Profile, Transform};
 
 use crate::logging::{event_code, log_warn_event};
+
+const STRIP_PIXELS: usize = 4096; // 16 KiB scratch buffer
 
 /// Transform `rgba` bytes in-place from an embedded ICC profile into standard sRGB.
 /// Returns the resolved color space description (`"sRGB"`, `"Display P3 -> sRGB"`, etc.).
@@ -55,19 +58,26 @@ pub fn apply_icc_to_srgb(file_path: &Path, rgba: &mut [u8], icc_bytes: &[u8]) ->
         }
     };
 
-    let pixel_count = rgba.len() / 4;
-    if pixel_count == 0 {
+    if rgba.len() < 4 {
         return "sRGB".to_string();
     }
 
-    // Transform in-place slice by slice (rgba8 packed pixels).
-    let mut dst = vec![0u8; rgba.len()];
-    transform.transform_pixels(rgba, &mut dst);
-    // Preserve original alpha channel cleanly (lcms2 ignores/copies alpha inconsistently across profiles).
-    for (src_px, dst_px) in rgba.chunks_exact_mut(4).zip(dst.chunks_exact(4)) {
-        src_px[0] = dst_px[0];
-        src_px[1] = dst_px[1];
-        src_px[2] = dst_px[2];
+    // Transform in small 16 KiB strips (0 MiB peak overhead vs +122 MiB on 32 MP frames),
+    // preserving the original alpha channel verbatim.
+    let strip_bytes = STRIP_PIXELS * 4;
+    let mut scratch = vec![0u8; strip_bytes.min(rgba.len())];
+    for chunk in rgba.chunks_mut(strip_bytes) {
+        let len = chunk.len() & !3;
+        if len == 0 {
+            continue;
+        }
+        let dst = &mut scratch[..len];
+        transform.transform_pixels(&chunk[..len], dst);
+        for (src_px, dst_px) in chunk[..len].chunks_exact_mut(4).zip(dst.chunks_exact(4)) {
+            src_px[0] = dst_px[0];
+            src_px[1] = dst_px[1];
+            src_px[2] = dst_px[2];
+        }
     }
 
     format!("{desc} -> sRGB")

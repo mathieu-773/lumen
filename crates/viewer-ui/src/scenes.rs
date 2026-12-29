@@ -51,7 +51,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(480),
             Some("Xiaomi"),
             Some("Xiaomi 15"),
-            Some("Chongqing, CN"),
+            Some("Chongqing, China"),
             ExifSummary {
                 format_badge: Some("HEIC".into()),
                 focal_length_mm: Some(23.0),
@@ -79,7 +79,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(480),
             Some("Xiaomi"),
             Some("Xiaomi 15"),
-            Some("Chongqing, CN"),
+            Some("Chongqing, China"),
             ExifSummary {
                 format_badge: Some("HEIC".into()),
                 focal_length_mm: Some(60.0),
@@ -107,7 +107,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(480),
             Some("Xiaomi"),
             Some("Xiaomi 15"),
-            Some("Chongqing, CN"),
+            Some("Chongqing, China"),
             ExifSummary {
                 format_badge: Some("HEIC".into()),
                 focal_length_mm: Some(14.0),
@@ -135,7 +135,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(480),
             Some("Xiaomi"),
             Some("Xiaomi 15"),
-            Some("Chongqing, CN"),
+            Some("Chongqing, China"),
             ExifSummary {
                 format_badge: Some("MP4 · DV".into()),
                 duration_ms: Some(14_000),
@@ -162,7 +162,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(480),
             Some("Xiaomi"),
             Some("Xiaomi 15"),
-            Some("Chongqing, CN"),
+            Some("Chongqing, China"),
             ExifSummary {
                 format_badge: Some("HEIC".into()),
                 focal_length_mm: Some(23.0),
@@ -212,7 +212,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(480),
             Some("FUJIFILM"),
             Some("X-T5"),
-            Some("Taipei, TW"),
+            Some("Taipei, Taiwan"),
             ExifSummary {
                 format_badge: Some("JPG".into()),
                 focal_length_mm: Some(35.0),
@@ -239,7 +239,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(120),
             Some("FUJIFILM"),
             Some("X-T5"),
-            Some("Zuerich, CH"),
+            Some("Zuerich, Switzerland"),
             ExifSummary {
                 format_badge: Some("JPG".into()),
                 focal_length_mm: Some(23.0),
@@ -266,7 +266,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(120),
             Some("FUJIFILM"),
             Some("X-T5"),
-            Some("Zuerich, CH"),
+            Some("Zuerich, Switzerland"),
             ExifSummary {
                 format_badge: Some("MOV · HLG".into()),
                 duration_ms: Some(28_000),
@@ -293,7 +293,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(120),
             Some("FUJIFILM"),
             Some("X-T5"),
-            Some("Zuerich, CH"),
+            Some("Zuerich, Switzerland"),
             ExifSummary {
                 format_badge: Some("JPG".into()),
                 focal_length_mm: Some(50.0),

@@ -148,6 +148,24 @@ fn setup(s: &mut AppState, waker: Waker) {
 
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let changed = s.poll_events(now);
+    if matches!(s.view_mode, ViewMode::Pillarbox) && s.pending_filmstrip_center {
+        if let Some(it) = s.current_item() {
+            let key = format!("fs-{}", it.media_key.as_str());
+            if s.pending_filmstrip_instant {
+                tx.scroll_center_in_instant("filmstrip-panel", key);
+            } else {
+                tx.scroll_center_in("filmstrip-panel", key);
+            }
+        }
+        s.pending_filmstrip_center = false;
+        s.pending_filmstrip_instant = false;
+    }
+    if matches!(s.view_mode, ViewMode::Gallery) && s.pending_scroll_active_tile {
+        if let Some(it) = s.current_item() {
+            tx.scroll_into_view_in("gallery-scroll", format!("tile-{}", it.media_key.as_str()));
+        }
+        s.pending_scroll_active_tile = false;
+    }
     // Keep strictly event-driven: only schedule a timer wake when a toast or HUD pill must fade.
     let next_due = [
         s.toast.as_ref().map(|t| t.expires_at),
@@ -166,15 +184,18 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
 
 fn on_window_geometry(s: &mut AppState, geom: WindowGeometry, _tx: &mut Tx) -> bool {
     s.window_state.maximized = geom.maximized;
-    if !geom.maximized && geom.scale_factor > 0.0 && geom.physical_size.0 > 0 {
+    if geom.scale_factor > 0.0 && geom.physical_size.0 > 0 {
         let lw = geom.physical_size.0 as f32 / geom.scale_factor as f32;
         let lh = geom.physical_size.1 as f32 / geom.scale_factor as f32;
         if lw >= 420.0 && lh >= 320.0 {
-            s.window_state.width = lw;
-            s.window_state.height = lh;
+            // Only overwrite saved non-maximized window dimensions when unmaximized.
+            if !geom.maximized {
+                s.window_state.width = lw;
+                s.window_state.height = lh;
+            }
             s.zoom.canvas_w = (lw - 408.0).max(200.0);
             s.zoom.canvas_h = lh.max(200.0);
-            s.gallery_cols = ((lw - 60.0) / 224.0).floor().max(1.0) as usize;
+            s.gallery_cols = ((lw - 76.0) / 224.0).floor().max(1.0) as usize;
         }
     }
     false

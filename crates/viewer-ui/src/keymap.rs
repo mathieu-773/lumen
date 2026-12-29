@@ -1,4 +1,5 @@
-//! Complete keyboard interaction handler matching specification §7.1–§7.4.
+//! Complete keyboard interaction handler with customizable keybindings, exact 2D grid navigation,
+//! scroll persistence, filmstrip centering, and Hold-to-Loupe (`z`).
 //!
 //! Key guarantees:
 //! - `q` is strictly a no-op in Gallery View (never quits).
@@ -6,15 +7,133 @@
 //! - Bare `z` ignores OS key-repeat `KeyDown` events and resets cleanly on key-up.
 
 use rune::{Key, KeyEvent, Tx};
-use viewer_core::model::CullingField;
+use viewer_core::model::{CullingField, KeyAction, KeyBinding};
 
 use crate::state::{AppState, Modal, ViewMode};
+
+fn dispatch_action(s: &mut AppState, action: KeyAction, tx: &mut Tx) -> bool {
+    match action {
+        KeyAction::ToggleFullscreen => {
+            s.toggle_fullscreen(tx);
+            true
+        }
+        KeyAction::ToggleSidebars => {
+            s.toggle_sidebars();
+            true
+        }
+        KeyAction::Compare => {
+            match s.view_mode.clone() {
+                ViewMode::Gallery => {
+                    if s.compare_select_mode {
+                        s.compare_select_mode = false;
+                        s.selected_keys.clear();
+                    } else {
+                        s.enter_compare_from_gallery();
+                    }
+                }
+                ViewMode::Pillarbox => s.fast_compare_from_pillarbox(),
+                ViewMode::Compare { .. } => s.step_back(tx),
+                ViewMode::Fullscreen { .. } => {}
+            }
+            true
+        }
+        KeyAction::Export => {
+            s.modal = Modal::Export;
+            true
+        }
+        KeyAction::ToggleReject => {
+            s.toggle_reject_active();
+            true
+        }
+        KeyAction::ToggleFavorite => {
+            s.toggle_favorite_active();
+            true
+        }
+        KeyAction::RotateCw => {
+            s.rotate_active(90);
+            true
+        }
+        KeyAction::RotateCcw => {
+            s.rotate_active(-90);
+            true
+        }
+        KeyAction::ToggleMute => {
+            s.toggle_video_mute();
+            true
+        }
+        KeyAction::TogglePureGrid => {
+            s.toggle_pure_grid();
+            true
+        }
+        KeyAction::ToggleSortOrder => {
+            s.toggle_sort_order();
+            true
+        }
+        KeyAction::CycleRejectFilter => {
+            s.filter.reject = s.filter.reject.cycle();
+            s.rebuild_visible_and_sections();
+            s.request_thumbnails_for_viewport();
+            true
+        }
+        KeyAction::ToggleFavoriteFilter => {
+            s.filter.favorites_only = !s.filter.favorites_only;
+            s.rebuild_visible_and_sections();
+            s.request_thumbnails_for_viewport();
+            true
+        }
+        KeyAction::OpenDateFilter => {
+            s.modal = Modal::DateFilter;
+            true
+        }
+    }
+}
+
+fn sync_nav_scroll(s: &mut AppState, tx: &mut Tx) {
+    let Some(it) = s.current_item() else { return };
+    let mk = it.media_key.as_str().to_string();
+    match s.view_mode {
+        ViewMode::Gallery => {
+            tx.scroll_into_view_in("gallery-scroll", format!("tile-{mk}"));
+            s.request_thumbnails_for_viewport();
+        }
+        ViewMode::Pillarbox => {
+            tx.scroll_center_in("filmstrip-panel", format!("fs-{mk}"));
+        }
+        _ => {}
+    }
+}
 
 pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let ctrl_or_cmd = ev.mods.ctrl || ev.mods.cmd;
     let alt = ev.mods.alt;
     let shift = ev.mods.shift;
     let no_mod = !ctrl_or_cmd && !alt && !shift && !ev.mods.logo;
+
+    // 0. Live shortcut recording inside the Shortcuts modal.
+    if let Some(action) = s.recording_shortcut {
+        if ev.key == Key::Escape {
+            s.recording_shortcut = None;
+            return true;
+        }
+        if let Key::Text(t) = &ev.key {
+            let key_lower = t.to_ascii_lowercase();
+            // Avoid binding bare empty keys or overriding Escape.
+            if !key_lower.is_empty() {
+                let binding = KeyBinding {
+                    key: key_lower,
+                    ctrl: ctrl_or_cmd,
+                    alt,
+                    shift,
+                };
+                s.settings.set_binding(action, binding);
+                s.recording_shortcut = None;
+                s.apply_settings();
+                s.show_toast(format!("Updated shortcut for {}", action.label()), 2.0);
+                return true;
+            }
+        }
+        return true;
+    }
 
     // 1. Global quit & undo/redo & modals (work in any view).
     if ev.is_command('q') {
@@ -71,6 +190,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Escape precedence: modal -> clear selection / compare select -> step back.
     if ev.key == Key::Escape {
         if s.modal != Modal::None {
+            s.recording_shortcut = None;
             s.modal = Modal::None;
             return true;
         }
@@ -93,6 +213,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     // `?` toggles shortcuts overlay even over modals.
     if matches!(&ev.key, Key::Text(t) if t == "?") && !ctrl_or_cmd && !alt {
+        s.recording_shortcut = None;
         s.modal = if s.modal == Modal::Shortcuts {
             Modal::None
         } else {
@@ -106,10 +227,46 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    // 2. Quick Filters (`Alt+*`).
+    // 2. Viewer zoom shortcuts (`Ctrl+0` reset, `+`/`=` zoom in, `-` zoom out).
+    let in_viewer = matches!(
+        s.view_mode,
+        ViewMode::Pillarbox | ViewMode::Fullscreen { .. } | ViewMode::Compare { .. }
+    );
+    if in_viewer {
+        if ev.is_command('0') {
+            s.zoom.reset();
+            return true;
+        }
+        if !ctrl_or_cmd && !alt {
+            if matches!(&ev.key, Key::Text(t) if t == "+" || t == "=") {
+                s.zoom
+                    .zoom_at(1.25, s.zoom.canvas_w * 0.5, s.zoom.canvas_h * 0.5);
+                s.request_full_res_1to1_if_zoomed();
+                return true;
+            }
+            if matches!(&ev.key, Key::Text(t) if t == "-") {
+                s.zoom
+                    .zoom_at(1.0 / 1.25, s.zoom.canvas_w * 0.5, s.zoom.canvas_h * 0.5);
+                return true;
+            }
+        }
+    }
+
+    // 3. Customizable keybindings (checked before fixed unmodified defaults so user overrides win).
+    if let Key::Text(t) = &ev.key {
+        let key_lower = t.to_ascii_lowercase();
+        for action in KeyAction::ALL {
+            let binding = s.settings.binding_for(action);
+            if binding.matches(&key_lower, ctrl_or_cmd, alt, shift) {
+                return dispatch_action(s, action, tx);
+            }
+        }
+    }
+
+    // 4. Fixed quick rating filters (`Alt+0..5`).
     if alt && !ctrl_or_cmd {
         if let Key::Text(t) = &ev.key {
-            match t.to_ascii_lowercase().as_str() {
+            match t.as_str() {
                 "0" => {
                     s.clear_filters();
                     return true;
@@ -123,24 +280,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     };
                     s.filter.unrated_only = false;
                     s.rebuild_visible_and_sections();
-                    return true;
-                }
-                "x" => {
-                    s.filter.reject = s.filter.reject.cycle();
-                    s.rebuild_visible_and_sections();
-                    return true;
-                }
-                "f" => {
-                    s.filter.favorites_only = !s.filter.favorites_only;
-                    s.rebuild_visible_and_sections();
-                    return true;
-                }
-                "g" => {
-                    s.toggle_pure_grid();
-                    return true;
-                }
-                "d" => {
-                    s.modal = Modal::DateFilter;
+                    s.request_thumbnails_for_viewport();
                     return true;
                 }
                 _ => {}
@@ -148,23 +288,19 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // 3. Hold-to-Loupe (`z`, bare key, ignore repeat & any modifier so Ctrl+Z never triggers!).
-    if matches!(&ev.key, Key::Text(t) if t == "z") && no_mod {
-        if matches!(
-            s.view_mode,
-            ViewMode::Pillarbox | ViewMode::Fullscreen { .. } | ViewMode::Compare { .. }
-        ) {
-            if tx.key_repeat() {
-                return true;
-            }
-            if !s.zoom.loupe_active {
-                s.zoom.loupe_active = true;
-            }
+    // 5. Hold-to-Loupe (`z`, bare key, ignore repeat & any modifier so Ctrl+Z never triggers!).
+    if matches!(&ev.key, Key::Text(t) if t == "z") && no_mod && in_viewer {
+        if tx.key_repeat() {
             return true;
         }
+        if !s.zoom.loupe_active {
+            s.zoom.loupe_active = true;
+            s.request_full_res_1to1_if_zoomed();
+        }
+        return true;
     }
 
-    // 4. View-switching & global unmodified shortcuts.
+    // 6. Fixed navigation, selection, and culling keys.
     if !ctrl_or_cmd && !alt {
         match &ev.key {
             Key::Tab => {
@@ -203,7 +339,15 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                         s.confirm_compare_selection();
                     } else if !s.visible_indices.is_empty() {
                         s.view_mode = ViewMode::Pillarbox;
+                        s.pending_filmstrip_center = true;
+                        s.pending_filmstrip_instant = true;
                         s.request_active_media();
+                        if let Some(it) = s.current_item() {
+                            tx.scroll_center_in_instant(
+                                "filmstrip-panel",
+                                format!("fs-{}", it.media_key.as_str()),
+                            );
+                        }
                     }
                     return true;
                 }
@@ -213,54 +357,6 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if !matches!(s.view_mode, ViewMode::Gallery) {
                     s.step_back(tx);
                 }
-                return true;
-            }
-            Key::Text(t) if t == "f" && !shift => {
-                s.toggle_fullscreen(tx);
-                return true;
-            }
-            Key::Text(t) if t.eq_ignore_ascii_case("f") && shift => {
-                s.toggle_favorite_active();
-                return true;
-            }
-            Key::Text(t) if t == "i" && !shift => {
-                s.toggle_sidebars();
-                return true;
-            }
-            Key::Text(t) if t == "c" && !shift => {
-                match s.view_mode.clone() {
-                    ViewMode::Gallery => {
-                        if s.compare_select_mode {
-                            s.compare_select_mode = false;
-                            s.selected_keys.clear();
-                        } else {
-                            s.enter_compare_from_gallery();
-                        }
-                    }
-                    ViewMode::Pillarbox => s.fast_compare_from_pillarbox(),
-                    ViewMode::Compare { .. } => s.step_back(tx),
-                    ViewMode::Fullscreen { .. } => {}
-                }
-                return true;
-            }
-            Key::Text(t) if t == "e" && !shift => {
-                s.modal = Modal::Export;
-                return true;
-            }
-            Key::Text(t) if t == "x" && !shift => {
-                s.toggle_reject_active();
-                return true;
-            }
-            Key::Text(t) if t == "r" && !shift => {
-                s.rotate_active(90);
-                return true;
-            }
-            Key::Text(t) if t.eq_ignore_ascii_case("r") && shift => {
-                s.rotate_active(-90);
-                return true;
-            }
-            Key::Text(t) if t == "m" && !shift => {
-                s.toggle_video_mute();
                 return true;
             }
             Key::Text(t) if matches!(t.as_str(), "0" | "1" | "2" | "3" | "4" | "5") && !shift => {
@@ -288,6 +384,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.seek_video_relative(-5_000);
                 } else {
                     s.step_delta(-1);
+                    sync_nav_scroll(s, tx);
                 }
                 return true;
             }
@@ -296,70 +393,77 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.seek_video_relative(5_000);
                 } else {
                     s.step_delta(1);
+                    sync_nav_scroll(s, tx);
                 }
                 return true;
             }
             Key::Up => {
-                let d = if matches!(s.view_mode, ViewMode::Gallery) {
-                    -(s.gallery_cols as isize)
+                if matches!(s.view_mode, ViewMode::Gallery) {
+                    s.step_grid_vertical(-1);
                 } else {
-                    -1
-                };
-                s.step_delta(d);
+                    s.step_delta(-1);
+                }
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::Down => {
-                let d = if matches!(s.view_mode, ViewMode::Gallery) {
-                    s.gallery_cols as isize
+                if matches!(s.view_mode, ViewMode::Gallery) {
+                    s.step_grid_vertical(1);
                 } else {
-                    1
-                };
-                s.step_delta(d);
+                    s.step_delta(1);
+                }
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::Text(t) if t == "h" && !shift => {
                 s.step_delta(-1);
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::Text(t) if t == "l" && !shift => {
                 s.step_delta(1);
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::Text(t) if t == "k" && !shift => {
-                let d = if matches!(s.view_mode, ViewMode::Gallery) {
-                    -(s.gallery_cols as isize)
+                if matches!(s.view_mode, ViewMode::Gallery) {
+                    s.step_grid_vertical(-1);
                 } else {
-                    -1
-                };
-                s.step_delta(d);
+                    s.step_delta(-1);
+                }
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::Text(t) if t == "j" && !shift => {
-                let d = if matches!(s.view_mode, ViewMode::Gallery) {
-                    s.gallery_cols as isize
+                if matches!(s.view_mode, ViewMode::Gallery) {
+                    s.step_grid_vertical(1);
                 } else {
-                    1
-                };
-                s.step_delta(d);
+                    s.step_delta(1);
+                }
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::Home => {
                 s.step_to(0);
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::Text(t) if t == "g" && !shift => {
                 s.step_to(0);
+                sync_nav_scroll(s, tx);
                 return true;
             }
             Key::End => {
                 if !s.visible_indices.is_empty() {
                     s.step_to(s.visible_indices.len() - 1);
+                    sync_nav_scroll(s, tx);
                 }
                 return true;
             }
             Key::Text(t) if t == "G" || (t.eq_ignore_ascii_case("g") && shift) => {
                 if !s.visible_indices.is_empty() {
                     s.step_to(s.visible_indices.len() - 1);
+                    sync_nav_scroll(s, tx);
                 }
                 return true;
             }

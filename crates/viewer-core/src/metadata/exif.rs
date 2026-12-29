@@ -41,16 +41,27 @@ pub fn parse_image_exif(path: &Path) -> ParsedExif {
         .unwrap_or_default();
 
     if matches!(ext.as_str(), "heic" | "heif" | "avif") {
-        if let Some(raw) = extract_heif_exif_bytes(path) {
-            return parse_heif_exif_payload(path, &raw);
-        }
-        // Fallback: scan file directly for an `Exif` box payload if libheif couldn't surface it.
-        if let Ok(bytes) = std::fs::read(path) {
+        let (raw_exif, dims) = extract_heif_info(path);
+        let mut parsed = if let Some(raw) = raw_exif {
+            parse_heif_exif_payload(path, &raw)
+        } else if let Ok(bytes) = std::fs::read(path) {
             if find_tiff_magic(&bytes).is_some() {
-                return parse_heif_exif_payload(path, &bytes);
+                parse_heif_exif_payload(path, &bytes)
+            } else {
+                ParsedExif::default()
+            }
+        } else {
+            ParsedExif::default()
+        };
+        // Prefer libheif's post-`irot` display dimensions so Xiaomi HEICs never stay NULL
+        // and iPhone portrait HEICs report upright dimensions.
+        if let Some((w, h)) = dims {
+            if w > 0 && h > 0 {
+                parsed.width = Some(w);
+                parsed.height = Some(h);
             }
         }
-        return ParsedExif::default();
+        return parsed;
     }
 
     let Ok(file) = File::open(path) else {
@@ -148,21 +159,33 @@ pub fn find_tiff_magic(data: &[u8]) -> Option<usize> {
     None
 }
 
-/// Extract raw `Exif` metadata block bytes from a HEIF/HEIC/AVIF container via `libheif-rs`.
-fn extract_heif_exif_bytes(path: &Path) -> Option<Vec<u8>> {
-    let path_str = path.to_str()?;
-    let ctx = HeifContext::read_from_file(path_str).ok()?;
-    let handle = ctx.primary_image_handle().ok()?;
+/// Extract raw `Exif` metadata block bytes AND upright display `(width, height)` in a single
+/// `HeifContext` open via `libheif-rs`.
+pub fn extract_heif_info(path: &Path) -> (Option<Vec<u8>>, Option<(u32, u32)>) {
+    let Some(path_str) = path.to_str() else {
+        return (None, None);
+    };
+    let Ok(ctx) = HeifContext::read_from_file(path_str) else {
+        return (None, None);
+    };
+    let Ok(handle) = ctx.primary_image_handle() else {
+        return (None, None);
+    };
+    let w = handle.width();
+    let h = handle.height();
+    let dims = (w > 0 && h > 0).then_some((w, h));
     let mut ids: [ItemId; 8] = [0; 8];
     let count = handle.metadata_block_ids(&mut ids, b"Exif");
-    if count == 0 {
-        return None;
-    }
-    handle.metadata(ids[0]).ok()
+    let exif_bytes = if count == 0 {
+        None
+    } else {
+        handle.metadata(ids[0]).ok()
+    };
+    (exif_bytes, dims)
 }
 
-/// Extract the embedded JPEG thumbnail bytes from IFD1 of a JPEG file, if present.
-pub fn extract_jpeg_embedded_thumbnail(path: &Path) -> Option<Vec<u8>> {
+/// Extract the embedded JPEG thumbnail bytes AND IFD0 Orientation tag from APP1 in a single read.
+pub fn extract_jpeg_embedded_thumbnail(path: &Path) -> Option<(Vec<u8>, Option<u16>)> {
     let mut bytes = Vec::new();
     File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
     // Find APP1 Exif segment (`FF E1 <len> "Exif\0\0" <tiff>`)
@@ -200,8 +223,40 @@ pub fn extract_jpeg_embedded_thumbnail(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// Minimal TIFF IFD0 -> IFD1 walker returning embedded JPEG thumbnail bytes if present.
-fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<Vec<u8>> {
+/// Extract embedded IFD1 JPEG thumbnail + IFD0 Orientation from a HEIF `Exif` metadata payload
+/// (e.g. Xiaomi 15 stores a `320×240` / `240×320` JPEG thumbnail inside `Exif` instead of a `thmb` box).
+pub fn extract_ifd1_jpeg_from_heif_exif(raw: &[u8]) -> Option<(Vec<u8>, Option<u16>)> {
+    // 1. Standard ISO/IEC 23008-12 4-byte offset prefix.
+    if raw.len() >= 8 {
+        let offset_prefix = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let tiff_start = 4usize.saturating_add(offset_prefix);
+        if tiff_start < raw.len() {
+            if let Some(res) = extract_ifd1_jpeg_from_tiff(&raw[tiff_start..]) {
+                return Some(res);
+            }
+        }
+    }
+    // 2. Raw TIFF starting at byte 0.
+    if raw.len() >= 4 && (raw[0..4] == TIFF_LE || raw[0..4] == TIFF_BE) {
+        if let Some(res) = extract_ifd1_jpeg_from_tiff(raw) {
+            return Some(res);
+        }
+    }
+    // 3. Fallback TIFF magic-byte scan for shifted Xiaomi-style payloads.
+    let mut start = 0usize;
+    while start + 8 <= raw.len() {
+        let rel = find_tiff_magic(&raw[start..])?;
+        let pos = start + rel;
+        if let Some(res) = extract_ifd1_jpeg_from_tiff(&raw[pos..]) {
+            return Some(res);
+        }
+        start = pos + 4;
+    }
+    None
+}
+
+/// Minimal TIFF IFD0 -> IFD1 walker returning embedded JPEG thumbnail bytes and IFD0 Orientation.
+fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<(Vec<u8>, Option<u16>)> {
     if tiff.len() < 8 {
         return None;
     }
@@ -229,6 +284,14 @@ fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<Vec<u8>> {
 
     let ifd0_off = read_u32(4)? as usize;
     let ifd0_count = read_u16(ifd0_off)? as usize;
+    let mut orientation: Option<u16> = None;
+    for i in 0..ifd0_count {
+        let entry = ifd0_off + 2 + i * 12;
+        if let Some(0x0112) = read_u16(entry) {
+            orientation = read_u16(entry + 8);
+            break;
+        }
+    }
     let next_ifd_ptr = ifd0_off.checked_add(2)?.checked_add(ifd0_count.checked_mul(12)?)?;
     let ifd1_off = read_u32(next_ifd_ptr)? as usize;
     if ifd1_off == 0 {
@@ -255,7 +318,7 @@ fn extract_ifd1_jpeg_from_tiff(tiff: &[u8]) -> Option<Vec<u8>> {
     }
     let slice = &tiff[off..off + len];
     if slice.len() >= 2 && slice[0] == 0xFF && slice[1] == 0xD8 {
-        Some(slice.to_vec())
+        Some((slice.to_vec(), orientation))
     } else {
         None
     }
@@ -350,9 +413,11 @@ fn extract_fields_from_exif(exif: &exif::Exif) -> ParsedExif {
 
     out.width = exif
         .get_field(Tag::PixelXDimension, In::PRIMARY)
+        .or_else(|| exif.get_field(Tag::ImageWidth, In::PRIMARY))
         .and_then(|f| f.value.get_uint(0));
     out.height = exif
         .get_field(Tag::PixelYDimension, In::PRIMARY)
+        .or_else(|| exif.get_field(Tag::ImageLength, In::PRIMARY))
         .and_then(|f| f.value.get_uint(0));
 
     out.focal_length_mm = read_rational(exif, Tag::FocalLength)

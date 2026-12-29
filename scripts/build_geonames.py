@@ -84,8 +84,9 @@ def main() -> None:
                 name_bytes = name.encode("utf-8")
                 if len(name_bytes) > 255:
                     name_bytes = name_bytes[:255]
+                pop_u32 = max(0, min(pop, 0xFFFF_FFFF))
                 records.append(
-                    struct.pack("<ff2sB", lat, lon, country.encode("ascii"), len(name_bytes))
+                    struct.pack("<ffI2sB", lat, lon, pop_u32, country.encode("ascii"), len(name_bytes))
                     + name_bytes
                 )
                 counts[country] += 1
@@ -95,7 +96,7 @@ def main() -> None:
         raise RuntimeError(f"Missing required countries in cities5000 index: {missing}")
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    header = struct.pack("<4sHI", b"LGEO", 1, len(records))
+    header = struct.pack("<4sHI", b"LGEO", 2, len(records))
     payload = header + b"".join(records)
     compressed = gzip.compress(payload, compresslevel=9)
     OUT_PATH.write_bytes(compressed)

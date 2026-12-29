@@ -1,7 +1,7 @@
 //! Two-stage thumbnail generator:
 //! 1. Disk cache hit (`$XDG_CACHE_HOME/lumen/thumbs/<prefix>/<media_key>.webp`).
 //! 2. Embedded EXIF/HEIF thumbnail (or first keyframe for video) if short edge >= 240 px.
-//! 3. Otherwise full decode + SIMD `fast_image_resize` (Catmull-Rom) downscale to 400 px long edge.
+//! 3. Otherwise downscaled decode (`max_edge = 400` BEFORE ICC transform) via SIMD `fast_image_resize`.
 //! 4. Encode WebP quality 80 and persist atomically.
 
 use std::path::Path;
@@ -10,7 +10,7 @@ use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
 use crate::cache::disk::DiskThumbCache;
-use crate::decode::{decode_embedded_thumbnail, decode_image_full};
+use crate::decode::{decode_embedded_thumbnail, decode_image_scaled};
 use crate::model::{DecodedImage, MediaKey, MediaType};
 use crate::video::extract_first_keyframe;
 
@@ -31,18 +31,23 @@ pub fn get_or_generate_thumbnail(
         }
     }
 
-    let source = match media_type {
+    let resized = match media_type {
         MediaType::Image => {
             let embedded = decode_embedded_thumbnail(file_path).ok().flatten();
             match embedded {
-                Some(img) if img.width.min(img.height) >= EMBEDDED_THUMB_MIN_SHORT_EDGE => img,
-                _ => decode_image_full(file_path).map_err(|e| e.to_string())?,
+                Some(img) if img.width.min(img.height) >= EMBEDDED_THUMB_MIN_SHORT_EDGE => {
+                    resize_to_long_edge_owned(img, THUMB_LONG_EDGE)
+                }
+                _ => decode_image_scaled(file_path, Some(THUMB_LONG_EDGE), None, 0)
+                    .map_err(|e| e.to_string())?,
             }
         }
-        MediaType::Video => extract_first_keyframe(file_path).map_err(|e| e.to_string())?,
+        MediaType::Video => {
+            let frame = extract_first_keyframe(file_path).map_err(|e| e.to_string())?;
+            resize_to_long_edge_owned(frame, THUMB_LONG_EDGE)
+        }
     };
 
-    let resized = resize_to_long_edge(&source, THUMB_LONG_EDGE);
     if let Ok(encoded) = encode_webp_quality(&resized, THUMB_WEBP_QUALITY) {
         let _ = disk_cache.put(media_key, &encoded);
     }
@@ -56,27 +61,37 @@ pub fn resize_to_long_edge(src: &DecodedImage, max_edge: u32) -> DecodedImage {
     if long == 0 || long <= max_edge {
         return src.clone();
     }
+    resize_to_long_edge_owned(src.clone(), max_edge)
+}
+
+/// In-place / zero-extra-clone resize for owned `DecodedImage` buffers.
+pub fn resize_to_long_edge_owned(mut src: DecodedImage, max_edge: u32) -> DecodedImage {
+    let long = src.width.max(src.height);
+    if long == 0 || long <= max_edge {
+        return src;
+    }
     let scale = max_edge as f32 / long as f32;
     let dst_w = (src.width as f32 * scale).round().max(1.0) as u32;
     let dst_h = (src.height as f32 * scale).round().max(1.0) as u32;
 
-    let mut src_buf = src.rgba.clone();
-    let Ok(src_view) = Image::from_slice_u8(src.width, src.height, &mut src_buf, PixelType::U8x4)
+    let Ok(src_view) = Image::from_slice_u8(src.width, src.height, &mut src.rgba, PixelType::U8x4)
     else {
-        return src.clone();
+        return src;
     };
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
-    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
+    let opts = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
+        .use_alpha(false);
     if resizer.resize(&src_view, &mut dst_img, &opts).is_err() {
-        return src.clone();
+        return src;
     }
 
     DecodedImage {
         width: dst_w,
         height: dst_h,
         rgba: dst_img.into_vec(),
-        color_space: src.color_space.clone(),
+        color_space: src.color_space,
         from_embedded_thumb: src.from_embedded_thumb,
     }
 }

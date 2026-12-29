@@ -25,6 +25,7 @@ pub fn apply_exif_orientation(img: DecodedImage, orientation: Option<u16>) -> De
     let mut dst = vec![0u8; new_w * new_h * 4];
 
     for y in 0..h {
+        let row_src = y * w;
         for x in 0..w {
             let (dx, dy) = match orient {
                 2 => (w - 1 - x, y),
@@ -36,7 +37,7 @@ pub fn apply_exif_orientation(img: DecodedImage, orientation: Option<u16>) -> De
                 8 => (y, w - 1 - x),
                 _ => (x, y),
             };
-            let si = (y * w + x) * 4;
+            let si = (row_src + x) * 4;
             let di = (dy * new_w + dx) * 4;
             dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
@@ -57,11 +58,16 @@ pub fn rotate_cw(img: &DecodedImage, rotation_deg: u16) -> DecodedImage {
     if deg == 0 {
         return img.clone();
     }
-    let orient = match deg {
+    rotate_cw_owned(img.clone(), deg)
+}
+
+/// Rotate an owned RGBA8 image clockwise with zero extra copy when `rotation_deg % 360 == 0`.
+pub fn rotate_cw_owned(img: DecodedImage, rotation_deg: u16) -> DecodedImage {
+    let orient = match rotation_deg % 360 {
         90 => Some(6),
         180 => Some(3),
         270 => Some(8),
-        _ => None,
+        _ => return img,
     };
-    apply_exif_orientation(img.clone(), orient)
+    apply_exif_orientation(img, orient)
 }

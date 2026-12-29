@@ -1,7 +1,7 @@
 //! Safe Rust wrapper around the `libplacebo` Vulkan HDR-to-SDR tone-mapping shim, with a clean
-//! perceptual CPU fallback (PQ/HLG -> BT.2390-style roll-off -> sRGB) for headless/GPU-less hosts.
+//! perceptual CPU fallback (HLG/PQ -> BT.2020->BT.709 gamut matrix -> soft roll-off -> sRGB).
 
-use crate::model::HdrTransfer;
+use crate::model::BaseTransfer;
 
 #[repr(C)]
 struct LumenPlacebo {
@@ -16,9 +16,34 @@ unsafe extern "C" {
         src_rgba: *const u8,
         width: i32,
         height: i32,
-        transfer_kind: i32,
+        base_transfer: i32,
         out_rgba: *mut u8,
     ) -> i32;
+    fn lumen_pl_tonemap_yuv(
+        ctx: *mut LumenPlacebo,
+        fmt_id: i32,
+        width: i32,
+        height: i32,
+        p0: *const u8,
+        stride0: i32,
+        p1: *const u8,
+        stride1: i32,
+        p2: *const u8,
+        stride2: i32,
+        base_transfer: i32,
+        full_range: i32,
+        is_bt2020: i32,
+        out_rgba: *mut u8,
+    ) -> i32;
+}
+
+/// Supported direct-upload YUV formats for GPU `libplacebo` conversion & tone-mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvFormat {
+    Nv12 = 1,
+    P010Le = 2,
+    Yuv420p = 3,
+    Yuv420p10Le = 4,
 }
 
 pub struct PlToneMapper {
@@ -52,33 +77,87 @@ impl PlToneMapper {
         !self.ptr.is_null()
     }
 
-    /// Tone-map `src_rgba` (`width * height * 4`) from `transfer` into SDR sRGB RGBA8.
+    fn base_transfer_code(t: BaseTransfer) -> i32 {
+        match t {
+            BaseTransfer::Sdr => 0,
+            BaseTransfer::Pq => 1,
+            BaseTransfer::Hlg => 2,
+        }
+    }
+
+    /// Direct planar/semi-planar YUV -> tone-mapped sRGB RGBA8 on the GPU via `libplacebo`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tonemap_yuv(
+        &mut self,
+        fmt: YuvFormat,
+        width: u32,
+        height: u32,
+        p0: &[u8],
+        stride0: usize,
+        p1: &[u8],
+        stride1: usize,
+        p2: Option<(&[u8], usize)>,
+        base_transfer: BaseTransfer,
+        full_range: bool,
+        is_bt2020: bool,
+    ) -> Option<Vec<u8>> {
+        if self.ptr.is_null() || width == 0 || height == 0 {
+            return None;
+        }
+        let expected = (width as usize) * (height as usize) * 4;
+        let mut out = vec![0u8; expected];
+        let (p2_ptr, stride2) = match p2 {
+            Some((b, s)) => (b.as_ptr(), s as i32),
+            None => (std::ptr::null(), 0),
+        };
+        let rc = unsafe {
+            lumen_pl_tonemap_yuv(
+                self.ptr,
+                fmt as i32,
+                width as i32,
+                height as i32,
+                p0.as_ptr(),
+                stride0 as i32,
+                p1.as_ptr(),
+                stride1 as i32,
+                p2_ptr,
+                stride2,
+                Self::base_transfer_code(base_transfer),
+                full_range as i32,
+                is_bt2020 as i32,
+                out.as_mut_ptr(),
+            )
+        };
+        if rc == 0 {
+            Some(out)
+        } else {
+            tracing::warn!(rc, "libplacebo YUV tone-map failed; falling back to CPU");
+            None
+        }
+    }
+
+    /// Tone-map `src_rgba` (`width * height * 4`) from `base_transfer` into SDR sRGB RGBA8.
     pub fn tonemap_rgba8(
         &mut self,
         src_rgba: &[u8],
         width: u32,
         height: u32,
-        transfer: HdrTransfer,
+        base_transfer: BaseTransfer,
+        is_bt2020: bool,
     ) -> Vec<u8> {
         let expected = (width as usize) * (height as usize) * 4;
-        if transfer == HdrTransfer::Sdr || src_rgba.len() < expected {
+        if base_transfer == BaseTransfer::Sdr || src_rgba.len() < expected {
             return src_rgba.to_vec();
         }
         if !self.ptr.is_null() {
             let mut out = vec![0u8; expected];
-            let kind = match transfer {
-                HdrTransfer::Sdr => 0,
-                HdrTransfer::Hdr10 => 1,
-                HdrTransfer::Hlg => 2,
-                HdrTransfer::DolbyVision => 3,
-            };
             let rc = unsafe {
                 lumen_pl_tonemap_rgba8(
                     self.ptr,
                     src_rgba.as_ptr(),
                     width as i32,
                     height as i32,
-                    kind,
+                    Self::base_transfer_code(base_transfer),
                     out.as_mut_ptr(),
                 )
             };
@@ -87,7 +166,7 @@ impl PlToneMapper {
             }
             tracing::warn!(rc, "libplacebo tone-map failed; falling back to CPU tone-map");
         }
-        tonemap_cpu_fallback(src_rgba, transfer)
+        tonemap_cpu_fallback(src_rgba, base_transfer, is_bt2020)
     }
 }
 
@@ -100,10 +179,16 @@ impl Drop for PlToneMapper {
     }
 }
 
-/// Perceptual CPU HDR-to-SDR tone-mapping fallback (SMPTE ST 2084 PQ / ARIB STD-B67 HLG -> sRGB)
-/// with soft Reinhard-like highlight roll-off so HDR/Dolby Vision frames never look grey/clipped.
-pub fn tonemap_cpu_fallback(src_rgba: &[u8], transfer: HdrTransfer) -> Vec<u8> {
-    if transfer == HdrTransfer::Sdr {
+/// Perceptual CPU HDR-to-SDR tone-mapping fallback:
+/// 1. Uses the exact base-layer EOTF (`Hlg` for HLG & Dolby Vision P8.4, `Pq` for HDR10 & P8.1).
+/// 2. Applies exact linear **BT.2020 -> BT.709/sRGB** gamut conversion (prevents oversaturation!).
+/// 3. Soft shoulder highlight compression + sRGB OETF.
+pub fn tonemap_cpu_fallback(
+    src_rgba: &[u8],
+    base_transfer: BaseTransfer,
+    is_bt2020: bool,
+) -> Vec<u8> {
+    if base_transfer == BaseTransfer::Sdr {
         return src_rgba.to_vec();
     }
     let mut out = vec![0u8; src_rgba.len()];
@@ -112,17 +197,27 @@ pub fn tonemap_cpu_fallback(src_rgba: &[u8], transfer: HdrTransfer) -> Vec<u8> {
         let g = src[1] as f32 / 255.0;
         let b = src[2] as f32 / 255.0;
 
-        let (lr, lg, lb) = match transfer {
-            HdrTransfer::Hdr10 | HdrTransfer::DolbyVision => (pq_eotf(r), pq_eotf(g), pq_eotf(b)),
-            HdrTransfer::Hlg => (hlg_eotf(r), hlg_eotf(g), hlg_eotf(b)),
-            HdrTransfer::Sdr => (r, g, b),
+        let (mut lr, mut lg, mut lb) = match base_transfer {
+            BaseTransfer::Pq => (pq_eotf(r), pq_eotf(g), pq_eotf(b)),
+            BaseTransfer::Hlg => (hlg_eotf(r), hlg_eotf(g), hlg_eotf(b)),
+            BaseTransfer::Sdr => (r, g, b),
         };
 
-        // Normalize 203 cd/m² SDR diffuse white to 1.0, then apply soft shoulder compression.
-        let scale = match transfer {
-            HdrTransfer::Hdr10 | HdrTransfer::DolbyVision => 10000.0 / 203.0,
-            HdrTransfer::Hlg => 1000.0 / 203.0,
-            HdrTransfer::Sdr => 1.0,
+        // BT.2020 -> BT.709 linear gamut conversion prevents neon/oversaturated reds and greens.
+        if is_bt2020 {
+            let nr = 1.6605 * lr - 0.5876 * lg - 0.0728 * lb;
+            let ng = -0.1246 * lr + 1.1329 * lg - 0.0083 * lb;
+            let nb = -0.0182 * lr - 0.1006 * lg + 1.1187 * lb;
+            lr = nr.max(0.0);
+            lg = ng.max(0.0);
+            lb = nb.max(0.0);
+        }
+
+        // Normalize 203 cd/m² SDR diffuse white to 1.0, then apply soft highlight shoulder.
+        let scale = match base_transfer {
+            BaseTransfer::Pq => 10000.0 / 203.0,
+            BaseTransfer::Hlg => 1000.0 / 203.0,
+            BaseTransfer::Sdr => 1.0,
         };
         let (tr, tg, tb) = (
             compress_sdr(lr * scale),
@@ -167,7 +262,6 @@ fn hlg_eotf(v: f32) -> f32 {
 #[inline]
 fn compress_sdr(x: f32) -> f32 {
     let x = x.max(0.0);
-    // Hable-inspired soft shoulder preserving midtones and gently rolling off specular peaks.
     x / (1.0 + 0.35 * x)
 }
 
