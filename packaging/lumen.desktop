@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lumen
+GenericName=Photo and Video Viewer
+Comment=Fast, keyboard-first, non-destructive native Linux photo & video viewer
+Exec=lumen %F
+Icon=lumen
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+MimeType=image/heic;image/heif;image/avif;image/jpeg;image/png;image/tiff;image/webp;video/mp4;video/quicktime;
+StartupWMClass=dev.lumen.viewer
+Keywords=photo;video;viewer;heic;gallery;exif;culling;
