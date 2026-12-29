@@ -441,6 +441,7 @@ pub fn timeline_bucket(item: &MediaItem, grouping: TimelineGrouping) -> (String,
     let local = utc_dt.with_timezone(&fixed);
 
     match grouping {
+        TimelineGrouping::None => ("all".to_string(), "All Photos".to_string()),
         TimelineGrouping::Day => (
             local.format("%Y-%m-%d").to_string(),
             local.format("%A, %-d %b %Y").to_string(),

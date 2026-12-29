@@ -56,6 +56,12 @@ const SCENES: &[SceneEntry] = &[
         s.view_mode = ViewMode::Gallery;
         s.modal = Modal::None;
     }),
+    ("gallery-grid", |s| {
+        s.load_demo_dataset();
+        s.set_grouping(viewer_core::model::TimelineGrouping::None);
+        s.view_mode = ViewMode::Gallery;
+        s.modal = Modal::None;
+    }),
     ("pillarbox", |s| {
         s.load_demo_dataset();
         s.active_index = 0; // 4:3 Xiaomi 15 Chongqing HEIC

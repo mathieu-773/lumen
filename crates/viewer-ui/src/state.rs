@@ -254,6 +254,7 @@ pub struct AppState {
     pub sections: Vec<TimelineSectionData>,
     pub filter: FilterState,
     pub grouping: TimelineGrouping,
+    pub last_dated_grouping: TimelineGrouping,
     pub date_filter_ui: DateFilterUi,
 
     // View & navigation
@@ -308,6 +309,11 @@ impl AppState {
     ) -> Self {
         let settings = load_settings(&paths.settings_path());
         let grouping = settings.default_grouping;
+        let last_dated_grouping = if grouping == TimelineGrouping::None {
+            TimelineGrouping::Day
+        } else {
+            grouping
+        };
         let include_subfolders = settings.default_include_subfolders;
         let current_folder = initial_folder.or_else(|| window_state.last_folder.clone());
 
@@ -325,6 +331,7 @@ impl AppState {
             sections: Vec::new(),
             filter: FilterState::default(),
             grouping,
+            last_dated_grouping,
             date_filter_ui: DateFilterUi::default(),
             view_mode: ViewMode::Gallery,
             modal: Modal::None,
@@ -562,6 +569,27 @@ impl AppState {
         });
     }
 
+    pub fn set_grouping(&mut self, g: TimelineGrouping) {
+        if g != TimelineGrouping::None {
+            self.last_dated_grouping = g;
+        }
+        self.grouping = g;
+        self.rebuild_visible_and_sections();
+    }
+
+    pub fn toggle_pure_grid(&mut self) {
+        if self.grouping == TimelineGrouping::None {
+            let restore = if self.last_dated_grouping == TimelineGrouping::None {
+                TimelineGrouping::Day
+            } else {
+                self.last_dated_grouping
+            };
+            self.set_grouping(restore);
+        } else {
+            self.set_grouping(TimelineGrouping::None);
+        }
+    }
+
     pub fn rebuild_visible_and_sections(&mut self) {
         self.visible_indices = self
             .all_items
@@ -577,17 +605,24 @@ impl AppState {
             self.active_index = self.visible_indices.len() - 1;
         }
 
+        // Keep day buckets populated even in pure Grid mode so the right-edge date scrubber still works.
+        let section_grouping = if self.grouping == TimelineGrouping::None {
+            TimelineGrouping::Day
+        } else {
+            self.grouping
+        };
+
         let mut sections: Vec<TimelineSectionData> = Vec::new();
         let mut section_map: HashMap<String, usize> = HashMap::new();
 
         for (vis_pos, &all_idx) in self.visible_indices.iter().enumerate() {
             let item = &self.all_items[all_idx];
-            let (bucket_key, bucket_date) = timeline_bucket(item, self.grouping);
+            let (bucket_key, bucket_date) = timeline_bucket(item, section_grouping);
             if let Some(&sec_idx) = section_map.get(&bucket_key) {
                 sections[sec_idx].indices.push(vis_pos);
             } else {
                 let loc = item.location_label.as_deref();
-                let label = match (self.grouping, loc) {
+                let label = match (section_grouping, loc) {
                     (TimelineGrouping::Day, Some(city)) => format!("{bucket_date} — {city}"),
                     _ => bucket_date,
                 };

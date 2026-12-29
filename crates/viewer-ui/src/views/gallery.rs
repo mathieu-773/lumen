@@ -101,8 +101,7 @@ fn build_toolbar(s: &AppState) -> El {
                 rune::Color::TRANSPARENT
             })
             .on_press(move |s: &mut AppState| {
-                s.grouping = g;
-                s.rebuild_visible_and_sections();
+                s.set_grouping(g);
             })
             .child(
                 text(g.label())
@@ -361,11 +360,70 @@ fn build_compare_banner(s: &AppState) -> El {
 }
 
 fn build_sectioned_grid(s: &AppState) -> El {
-    let grid_sections: Vec<GridSection> = s
-        .sections
-        .iter()
-        .map(|sec| GridSection::new(sec.indices.len()).header_height(36.0).sticky())
-        .collect();
+    let grid_child = if s.grouping == TimelineGrouping::None {
+        el().key("gallery-grid")
+            .w_full()
+            .virtual_grid(
+                s.visible_indices.len(),
+                (CELL_W, CELL_H),
+                |s: &AppState, vis_idx: usize| {
+                    let k = s
+                        .item_at_visible(vis_idx)
+                        .map(|it| format!("tile-{}", it.media_key.as_str()))
+                        .unwrap_or_else(|| format!("tile-{vis_idx}"));
+                    Cow::Owned(k)
+                },
+                |s: &AppState, vis_idx: usize| build_tile(s, vis_idx),
+            )
+    } else {
+        let grid_sections: Vec<GridSection> = s
+            .sections
+            .iter()
+            .map(|sec| GridSection::new(sec.indices.len()).header_height(36.0).sticky())
+            .collect();
+
+        el().key("gallery-grid")
+            .w_full()
+            .virtual_grid_sections(
+                grid_sections,
+                (CELL_W, CELL_H),
+                |s: &AppState, gi: GridSectionItem| match gi {
+                    GridSectionItem::Header(sec) => {
+                        let k = s
+                            .sections
+                            .get(sec)
+                            .map(|d| format!("sec-hdr-{}", d.key))
+                            .unwrap_or_else(|| format!("sec-hdr-{sec}"));
+                        Cow::Owned(k)
+                    }
+                    GridSectionItem::Tile { section, index } => {
+                        let vis_idx = s
+                            .sections
+                            .get(section)
+                            .and_then(|d| d.indices.get(index))
+                            .copied()
+                            .unwrap_or(0);
+                        let k = s
+                            .item_at_visible(vis_idx)
+                            .map(|it| format!("tile-{}", it.media_key.as_str()))
+                            .unwrap_or_else(|| format!("tile-{section}-{index}"));
+                        Cow::Owned(k)
+                    }
+                },
+                |s: &AppState, gi: GridSectionItem| match gi {
+                    GridSectionItem::Header(sec) => build_section_header(s, sec),
+                    GridSectionItem::Tile { section, index } => {
+                        let vis_idx = s
+                            .sections
+                            .get(section)
+                            .and_then(|d| d.indices.get(index))
+                            .copied()
+                            .unwrap_or(0);
+                        build_tile(s, vis_idx)
+                    }
+                },
+            )
+    };
 
     el().key("gallery-scroll")
         .grow(1.0)
@@ -374,49 +432,7 @@ fn build_sectioned_grid(s: &AppState) -> El {
         .px(14.0)
         .py(8.0)
         .scroll(rune::ScrollSpec::default())
-        .child(
-            el().key("gallery-grid")
-                .w_full()
-                .virtual_grid_sections(
-                    grid_sections,
-                    (CELL_W, CELL_H),
-                    |s: &AppState, gi: GridSectionItem| match gi {
-                        GridSectionItem::Header(sec) => {
-                            let k = s
-                                .sections
-                                .get(sec)
-                                .map(|d| format!("sec-hdr-{}", d.key))
-                                .unwrap_or_else(|| format!("sec-hdr-{sec}"));
-                            Cow::Owned(k)
-                        }
-                        GridSectionItem::Tile { section, index } => {
-                            let vis_idx = s
-                                .sections
-                                .get(section)
-                                .and_then(|d| d.indices.get(index))
-                                .copied()
-                                .unwrap_or(0);
-                            let k = s
-                                .item_at_visible(vis_idx)
-                                .map(|it| format!("tile-{}", it.media_key.as_str()))
-                                .unwrap_or_else(|| format!("tile-{section}-{index}"));
-                            Cow::Owned(k)
-                        }
-                    },
-                    |s: &AppState, gi: GridSectionItem| match gi {
-                        GridSectionItem::Header(sec) => build_section_header(s, sec),
-                        GridSectionItem::Tile { section, index } => {
-                            let vis_idx = s
-                                .sections
-                                .get(section)
-                                .and_then(|d| d.indices.get(index))
-                                .copied()
-                                .unwrap_or(0);
-                            build_tile(s, vis_idx)
-                        }
-                    },
-                ),
-        )
+        .child(grid_child)
 }
 
 fn build_section_header(s: &AppState, sec_idx: usize) -> El {

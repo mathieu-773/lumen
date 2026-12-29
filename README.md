@@ -24,7 +24,7 @@ The workspace is split cleanly into two crates so UI API churn in pre-1.0 Rune n
   - `store`: SQLite WAL database (`$XDG_DATA_HOME/lumen/library.sqlite`), 100-entry undo/redo ring buffer, atomic JSON settings/window-state persistence, and Smart Export engine.
   - `logging`: Rolling JSONL structured logs (`$XDG_STATE_HOME/lumen/logs/lumen.jsonl`, 10 MB / daily, 5 retained) with required `event_code`, `file_path`, and `reason` fields.
 - **`crates/viewer-ui`** (`lumen` binary, pinned to `anomalyco/rune` rev `ed8d5b0e8735fcee7791ce223667159d1264e7cc`):
-  - Gallery View (sectioned virtual grid, Day/Week/Month/Year grouping, quick filters, date range filter, selection & Compare Selection Mode, right-edge date scrubber).
+  - Gallery View (pure continuous `Grid` or sectioned `Day`/`Week`/`Month`/`Year` grouping, quick filters, date range filter, selection & Compare Selection Mode, right-edge date scrubber).
   - Pillarbox Viewer (full-height photo with zero bottom navigation bar, filmstrip, inspector, smart auto-collapse for aspect > `1.65` or video, temporary `i` overlay, direct wheel zoom/drag-pan, hold-`z` 1:1 loupe, video scrub bar).
   - True Fullscreen (`f`) & Side-by-Side Compare Mode (`c`, 2-up / 2×2 for stills with synced zoom/pan/loupe).
   - Modals: Settings (`Ctrl+,`), Keyboard Shortcuts (`?`), Smart Export (`e`), Date Filter (`Alt+d`).
@@ -46,6 +46,13 @@ To rebuild the embedded GeoNames `cities5000` index (already committed at `crate
 ```bash
 cargo build --release
 ./target/release/lumen /path/to/your/photos
+```
+
+To build a native **Ubuntu 26.04 LTS** `.deb` package (using an official `ubuntu:26.04` Docker container so shared library SONAMEs match 26.04):
+
+```bash
+./scripts/build-deb-ubuntu2604.sh
+sudo apt install ./dist/lumen_0.1.0-1_ubuntu26.04_amd64.deb
 ```
 
 Optional CLI flags:
@@ -72,7 +79,7 @@ Optional CLI flags:
 | Scroll wheel / Double-click | Zoom directly over canvas / reset to fit |
 | `Space` / `m` / `Shift+←/→` | Video play/pause / mute / seek ±5 s (Gallery `Space`: toggle select) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo culling mutation |
-| `Alt+0`, `Alt+1`–`5`, `Alt+x`, `Alt+f`, `Alt+d` | Clear filters, min rating, cycle reject filter, favorites, date range |
+| `Alt+0`, `Alt+1`–`5`, `Alt+x`, `Alt+f`, `Alt+d`, `Alt+g` | Clear filters, min rating, cycle reject filter, favorites, date range, toggle pure Grid / timeline grouping |
 | `e` / `Ctrl+,` / `?` | Smart Export / Settings / Shortcuts overlay |
 
 ## Testing & Headless Verification
@@ -82,7 +89,7 @@ Optional CLI flags:
 cargo test --workspace
 
 # Render headless PNG snapshots & inspect element trees (no display server needed)
-for scene in gallery pillarbox pillarbox-wide pillarbox-video compare-2up compare-2x2 fullscreen settings shortcuts export empty-filter; do
+for scene in gallery gallery-grid pillarbox pillarbox-wide pillarbox-video compare-2up compare-2x2 fullscreen settings shortcuts export empty-filter; do
   cargo run -p viewer-ui -- --scene "$scene" --size 1440x900 --scale 1 --settle \
     --snap "test_output/${scene}.png" --tree "test_output/${scene}.json"
 done

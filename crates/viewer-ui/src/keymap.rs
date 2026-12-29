@@ -135,6 +135,10 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.rebuild_visible_and_sections();
                     return true;
                 }
+                "g" => {
+                    s.toggle_pure_grid();
+                    return true;
+                }
                 "d" => {
                     s.modal = Modal::DateFilter;
                     return true;

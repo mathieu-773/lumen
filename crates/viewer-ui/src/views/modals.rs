@@ -60,8 +60,7 @@ fn build_settings_dialog(s: &AppState) -> El {
                 let active = s.settings.default_grouping == g;
                 chip(g.label(), active).on_press(move |s: &mut AppState| {
                     s.settings.default_grouping = g;
-                    s.grouping = g;
-                    s.rebuild_visible_and_sections();
+                    s.set_grouping(g);
                     s.apply_settings();
                 })
             })),
@@ -324,6 +323,7 @@ fn build_shortcuts_dialog() -> El {
                 ("Alt+1–5", "Filter rating >= N stars"),
                 ("Alt+x", "Cycle All → Hide Rejected → Rejected Only"),
                 ("Alt+f / Alt+d", "Favorites only / Date Range Filter"),
+                ("Alt+g", "Toggle Pure Grid (no separators) / Timeline grouping"),
             ],
         ),
     ];

@@ -356,6 +356,7 @@ impl FilterState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TimelineGrouping {
+    None,
     #[default]
     Day,
     Week,
@@ -364,10 +365,11 @@ pub enum TimelineGrouping {
 }
 
 impl TimelineGrouping {
-    pub const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::Year];
+    pub const ALL: [Self; 5] = [Self::None, Self::Day, Self::Week, Self::Month, Self::Year];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::None => "Grid",
             Self::Day => "Day",
             Self::Week => "Week",
             Self::Month => "Month",

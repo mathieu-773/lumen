@@ -213,3 +213,32 @@ fn modal_escape_preserves_viewer_and_zoom_state() {
     assert_eq!(rt.state.modal, Modal::None);
     assert_eq!(rt.state.active_index, 1);
 }
+
+#[test]
+fn alt_g_toggles_pure_grid_and_remembers_last_dated_grouping() {
+    use viewer_core::model::TimelineGrouping;
+
+    let (_tmp, mut rt) = make_rt();
+    let alt = Mods {
+        alt: true,
+        ..Mods::NONE
+    };
+    assert_eq!(rt.state.grouping, TimelineGrouping::Day);
+
+    // Alt+g switches Day -> pure Grid (TimelineGrouping::None)
+    send_key(&mut rt, Key::Text("g".into()), alt);
+    assert_eq!(rt.state.grouping, TimelineGrouping::None);
+    // Date scrubber buckets stay populated even in pure Grid mode.
+    assert!(!rt.state.sections.is_empty());
+
+    // Alt+g again restores Day
+    send_key(&mut rt, Key::Text("g".into()), alt);
+    assert_eq!(rt.state.grouping, TimelineGrouping::Day);
+
+    // Switch to Week, toggle to Grid, toggle back -> restores Week
+    rt.state.set_grouping(TimelineGrouping::Week);
+    send_key(&mut rt, Key::Text("g".into()), alt);
+    assert_eq!(rt.state.grouping, TimelineGrouping::None);
+    send_key(&mut rt, Key::Text("g".into()), alt);
+    assert_eq!(rt.state.grouping, TimelineGrouping::Week);
+}
