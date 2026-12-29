@@ -1,0 +1,135 @@
+//! Content-addressed disk LRU thumbnail cache (`$XDG_CACHE_HOME/lumen/thumbs/<prefix>/<key>.webp`).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use walkdir::WalkDir;
+
+use crate::model::MediaKey;
+
+pub struct DiskThumbCache {
+    root_dir: PathBuf,
+    cap_bytes: AtomicU64,
+}
+
+impl DiskThumbCache {
+    pub fn new(root_dir: PathBuf, cap_mb: u64) -> Self {
+        let _ = fs::create_dir_all(&root_dir);
+        Self {
+            root_dir,
+            cap_bytes: AtomicU64::new(cap_mb.saturating_mul(1024 * 1024)),
+        }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn set_cap_mb(&self, cap_mb: u64) {
+        self.cap_bytes
+            .store(cap_mb.saturating_mul(1024 * 1024), Ordering::Relaxed);
+    }
+
+    pub fn path_for(&self, key: &MediaKey) -> PathBuf {
+        let prefix = key
+            .as_str()
+            .split('_')
+            .nth(1)
+            .and_then(|h| h.get(0..2))
+            .unwrap_or("00");
+        self.root_dir
+            .join(prefix)
+            .join(format!("{}.webp", key.as_str()))
+    }
+
+    pub fn get(&self, key: &MediaKey) -> Option<Vec<u8>> {
+        let path = self.path_for(key);
+        let bytes = fs::read(&path).ok()?;
+        // Touch mtime lazily for LRU tracking (ignore errors on read-only FS).
+        let _ = touch_mtime(&path);
+        Some(bytes)
+    }
+
+    pub fn contains(&self, key: &MediaKey) -> bool {
+        self.path_for(key).is_file()
+    }
+
+    pub fn put(&self, key: &MediaKey, webp_bytes: &[u8]) -> io::Result<()> {
+        let path = self.path_for(key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("webp.tmp");
+        fs::write(&tmp, webp_bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Calculate total bytes currently used by cached WebP thumbnails.
+    pub fn total_bytes(&self) -> u64 {
+        WalkDir::new(&self.root_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    /// Prune oldest-modified thumbnails until total size is at or below `cap_bytes`.
+    /// Returns number of deleted files.
+    pub fn prune_lru(&self) -> usize {
+        let cap = self.cap_bytes.load(Ordering::Relaxed);
+        let mut entries: Vec<(SystemTime, u64, PathBuf)> = WalkDir::new(&self.root_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| {
+                let p = e.path().to_path_buf();
+                if p.extension().and_then(|s| s.to_str()) != Some("webp") {
+                    return None;
+                }
+                let meta = e.metadata().ok()?;
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                Some((mtime, meta.len(), p))
+            })
+            .collect();
+
+        let mut total: u64 = entries.iter().map(|(_, sz, _)| *sz).sum();
+        if total <= cap {
+            return 0;
+        }
+
+        // Oldest first.
+        entries.sort_by_key(|(mtime, _, _)| *mtime);
+        let mut removed = 0usize;
+        for (_, sz, path) in entries {
+            if total <= cap {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(sz);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Delete every cached thumbnail file.
+    pub fn clear_all(&self) -> io::Result<()> {
+        if self.root_dir.exists() {
+            fs::remove_dir_all(&self.root_dir)?;
+        }
+        fs::create_dir_all(&self.root_dir)?;
+        Ok(())
+    }
+}
+
+fn touch_mtime(path: &Path) -> io::Result<()> {
+    let f = fs::File::options().write(true).open(path)?;
+    f.set_modified(SystemTime::now())?;
+    Ok(())
+}

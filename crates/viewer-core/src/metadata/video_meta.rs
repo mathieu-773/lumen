@@ -1,0 +1,182 @@
+//! Video metadata probing via `ffmpeg-next` plus lightweight ISO BMFF atom scan for
+//! QuickTime creation dates, GPS ISO-6709 coordinates, and Dolby Vision/HDR transfer detection.
+
+use std::path::Path;
+
+use chrono::NaiveDateTime;
+use ffmpeg_next as ffmpeg;
+
+use crate::metadata::timestamp::parse_iso8601_datetime;
+use crate::model::HdrTransfer;
+
+#[derive(Debug, Clone, Default)]
+pub struct VideoMeta {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub fps: Option<f32>,
+    pub video_codec: Option<String>,
+    pub hdr_transfer: HdrTransfer,
+    pub captured_local: Option<NaiveDateTime>,
+    pub tz_offset_min: Option<i32>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+}
+
+/// Probe metadata of an `.mp4` or `.mov` video file.
+pub fn probe_video_metadata(path: &Path) -> VideoMeta {
+    let mut meta = VideoMeta::default();
+    let _ = ffmpeg::init();
+
+    if let Ok(ictx) = ffmpeg::format::input(path) {
+        let duration_us = ictx.duration();
+        if duration_us > 0 {
+            meta.duration_ms = Some((duration_us as u64) / 1000);
+        }
+
+        // Container metadata tags
+        let container_meta = ictx.metadata();
+        for key in [
+            "com.apple.quicktime.creationdate",
+            "creation_time",
+            "date",
+        ] {
+            if let Some(val) = container_meta.get(key) {
+                if let Some((dt, off)) = parse_iso8601_datetime(val) {
+                    meta.captured_local = Some(dt);
+                    meta.tz_offset_min = off;
+                    break;
+                }
+            }
+        }
+        if meta.camera_make.is_none() {
+            meta.camera_make = container_meta
+                .get("com.apple.quicktime.make")
+                .map(|s| s.to_string());
+        }
+        if meta.camera_model.is_none() {
+            meta.camera_model = container_meta
+                .get("com.apple.quicktime.model")
+                .map(|s| s.to_string());
+        }
+        if meta.gps_lat.is_none() {
+            for key in ["com.apple.quicktime.location.ISO6709", "location"] {
+                if let Some(val) = container_meta.get(key) {
+                    if let Some((lat, lon)) = parse_iso6709(val) {
+                        meta.gps_lat = Some(lat);
+                        meta.gps_lon = Some(lon);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(stream) = ictx.streams().best(ffmpeg::media::Type::Video) {
+            let params = stream.parameters();
+            if let Ok(dec) = ffmpeg::codec::context::Context::from_parameters(params) {
+                if let Ok(video) = dec.decoder().video() {
+                    let w = video.width();
+                    let h = video.height();
+                    if w > 0 && h > 0 {
+                        meta.width = Some(w);
+                        meta.height = Some(h);
+                    }
+                    let trc = video.color_transfer_characteristic();
+                    meta.hdr_transfer = match trc {
+                        ffmpeg::color::TransferCharacteristic::SMPTE2084 => HdrTransfer::Hdr10,
+                        ffmpeg::color::TransferCharacteristic::ARIB_STD_B67 => HdrTransfer::Hlg,
+                        _ => HdrTransfer::Sdr,
+                    };
+                }
+            }
+
+            let codec_id = stream.parameters().id();
+            meta.video_codec = Some(friendly_codec_name(codec_id));
+
+            let avg = stream.avg_frame_rate();
+            if avg.denominator() > 0 && avg.numerator() > 0 {
+                meta.fps = Some(avg.numerator() as f32 / avg.denominator() as f32);
+            }
+
+            if meta.captured_local.is_none() {
+                if let Some(val) = stream.metadata().get("creation_time") {
+                    if let Some((dt, off)) = parse_iso8601_datetime(val) {
+                        meta.captured_local = Some(dt);
+                        meta.tz_offset_min = off;
+                    }
+                }
+            }
+
+            // Detect Dolby Vision from stream side data (`AV_PKT_DATA_DOVI_CONF` = 25).
+            for sd in stream.side_data() {
+                if sd.kind() == ffmpeg::packet::side_data::Type::DOVI_CONF {
+                    meta.hdr_transfer = HdrTransfer::DolbyVision;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Lightweight check for `dvcC` / `dvvC` box signature in case older ffmpeg didn't tag side data.
+    if meta.hdr_transfer != HdrTransfer::DolbyVision {
+        if has_dovi_box_signature(path) {
+            meta.hdr_transfer = HdrTransfer::DolbyVision;
+        }
+    }
+
+    meta
+}
+
+fn friendly_codec_name(id: ffmpeg::codec::Id) -> String {
+    match id {
+        ffmpeg::codec::Id::HEVC => "HEVC".to_string(),
+        ffmpeg::codec::Id::H264 => "H.264".to_string(),
+        ffmpeg::codec::Id::AV1 => "AV1".to_string(),
+        ffmpeg::codec::Id::VP9 => "VP9".to_string(),
+        ffmpeg::codec::Id::PRORES => "ProRes".to_string(),
+        other => format!("{other:?}").to_ascii_uppercase(),
+    }
+}
+
+/// Parse ISO-6709 location string like `"+29.5630+106.5516+300.000/"` or `"+47.3769+008.5417/"`.
+pub fn parse_iso6709(raw: &str) -> Option<(f64, f64)> {
+    let s = raw.trim().trim_end_matches('/');
+    let mut parts: Vec<f64> = Vec::new();
+    let mut start = None;
+    for (i, ch) in s.char_indices() {
+        if ch == '+' || ch == '-' {
+            if let Some(st) = start {
+                if let Ok(v) = s[st..i].parse::<f64>() {
+                    parts.push(v);
+                }
+            }
+            start = Some(i);
+        }
+    }
+    if let Some(st) = start {
+        if let Ok(v) = s[st..].parse::<f64>() {
+            parts.push(v);
+        }
+    }
+    if parts.len() >= 2 && (-90.0..=90.0).contains(&parts[0]) && (-180.0..=180.0).contains(&parts[1]) {
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+/// Quick header scan (first 256 KiB) for Dolby Vision configuration boxes (`dvcC` / `dvvC`).
+fn has_dovi_box_signature(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 256 * 1024];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let slice = &buf[..n];
+    slice.windows(4).any(|w| w == b"dvcC" || w == b"dvvC")
+}
