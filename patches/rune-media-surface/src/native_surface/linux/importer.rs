@@ -497,26 +497,7 @@ impl Importer {
         if spec.logical_planes == 2 {
             let [cw, ch] = spec.plane_copy_extent(buffer.size, 1);
             let chroma = rune_gpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(
-                rune_gpu::TexelCopyTextureInfo {
-                    texture: &source,
-                    mip_level: 0,
-                    origin: rune_gpu::Origin3d::ZERO,
-                    aspect: rune_gpu::TextureAspect::Plane0,
-                },
-                targets[0].as_image_copy(),
-                full,
-            );
-            encoder.copy_texture_to_texture(
-                rune_gpu::TexelCopyTextureInfo {
-                    texture: &source,
-                    mip_level: 0,
-                    origin: rune_gpu::Origin3d::ZERO,
-                    aspect: rune_gpu::TextureAspect::Plane1,
-                },
-                targets[1].as_image_copy(),
-                chroma,
-            );
+            copy_biplanar_planes(&mut encoder, &source, &targets, full, chroma)?;
         } else if spec.swap_rb {
             let view = dst_view.as_ref().expect("swap_rb copy allocates cached dst_view");
             self.post.copy_swap_rb_10bit(
@@ -617,6 +598,127 @@ impl Importer {
         let (scratch_bytes, scratch_slots) = self.post.scratch_residency();
         (bytes.saturating_add(scratch_bytes), slots.saturating_add(scratch_slots))
     }
+}
+
+/// Copies both planes of an imported `NV12`/`P010` dmabuf into its single-plane `R8/Rg8` or
+/// `R16/Rg16` target textures with raw Vulkan `vkCmdCopyImage` calls.
+///
+/// `rune_gpu::CommandEncoder::copy_texture_to_texture` validates identical whole-image formats and
+/// matching aspect masks, which rejects the legal Vulkan multi-planar-plane-to-single-plane copy
+/// (`VK_FORMAT_G10X6...2PLANE` plane 0 -> `R16_UNORM`, plane 1 -> `R16G16_UNORM`, or NV12 ->
+/// `R8_UNORM`/`R8G8_UNORM`). Record the copy directly while still using Rune's layout transitions
+/// and texture-use tracking for barriers, lazy initialization and lifetime retention.
+#[allow(unsafe_code)]
+fn copy_biplanar_planes(
+    encoder: &mut rune_gpu::CommandEncoder,
+    source: &rune_gpu::Texture,
+    targets: &[rune_gpu::Texture; 2],
+    full: rune_gpu::Extent3d,
+    chroma: rune_gpu::Extent3d,
+) -> Result<(), String> {
+    use rune_gpu::{TextureTransition, TextureUses, vk};
+
+    let src_image = source
+        .raw_vk_image()
+        .ok_or_else(|| "biplanar dmabuf source texture is invalid".to_owned())?;
+    let dst_y = targets[0]
+        .raw_vk_image()
+        .ok_or_else(|| "biplanar dmabuf plane 0 target texture is invalid".to_owned())?;
+    let dst_uv = targets[1]
+        .raw_vk_image()
+        .ok_or_else(|| "biplanar dmabuf plane 1 target texture is invalid".to_owned())?;
+
+    encoder.transition_resources(
+        std::iter::empty(),
+        [
+            TextureTransition {
+                texture: source,
+                selector: None,
+                state: TextureUses::COPY_SRC,
+            },
+            TextureTransition {
+                texture: &targets[0],
+                selector: None,
+                state: TextureUses::COPY_DST,
+            },
+            TextureTransition {
+                texture: &targets[1],
+                selector: None,
+                state: TextureUses::COPY_DST,
+            },
+        ]
+        .into_iter(),
+    );
+
+    let copy_plane = |plane_aspect, extent: rune_gpu::Extent3d| vk::ImageCopy {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: plane_aspect,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+        extent: vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        },
+    };
+    let y_copy = copy_plane(vk::ImageAspectFlags::PLANE_0, full);
+    let uv_copy = copy_plane(vk::ImageAspectFlags::PLANE_1, chroma);
+
+    // SAFETY: `src_image`, `dst_y` and `dst_uv` belong to this encoder's device and are retained
+    // in `encoder.uses` by the transition calls above for the lifetime of this submission. The
+    // source image was imported in `TRANSFER_SRC_OPTIMAL`; both targets are transitioned to
+    // `TRANSFER_DST_OPTIMAL` above before the raw copy and to `RESOURCE` afterwards.
+    let recorded = unsafe {
+        encoder.with_raw_vk_cmd(|raw, cmd| {
+            raw.cmd_copy_image(
+                cmd,
+                src_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst_y,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[y_copy],
+            );
+            raw.cmd_copy_image(
+                cmd,
+                src_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst_uv,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[uv_copy],
+            );
+        })
+    };
+    if recorded.is_none() {
+        return Err("failed to record biplanar dmabuf plane copy".into());
+    }
+
+    encoder.transition_resources(
+        std::iter::empty(),
+        [
+            TextureTransition {
+                texture: &targets[0],
+                selector: None,
+                state: TextureUses::RESOURCE,
+            },
+            TextureTransition {
+                texture: &targets[1],
+                selector: None,
+                state: TextureUses::RESOURCE,
+            },
+        ]
+        .into_iter(),
+    );
+    Ok(())
 }
 
 const fn is_pool_active(shown: bool, last_import_frame_gen: u64, current_frame_gen: u64) -> bool {
