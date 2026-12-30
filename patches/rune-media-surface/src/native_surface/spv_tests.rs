@@ -47,3 +47,28 @@ fn surface_spv_archive_and_table_are_valid_and_sorted() {
         );
     }
 }
+
+#[test]
+fn lean_wgsl_sentinel_matches_video_shader_and_archive() {
+    // Lean Linux/Android builds replace the WGSL source with a `b3:<blake3>` sentinel; it must be
+    // kept in sync with `video.wgsl` when the precompiled `surface_vulkan.spv` is regenerated.
+    let generated = include_str!("wgsl_gen.rs.inc");
+    let sentinel = generated
+        .lines()
+        .find(|line| line.contains("const WGSL: &str = \"b3:"))
+        .and_then(|line| line.split('"').nth(1))
+        .expect("wgsl_gen.rs.inc must contain a lean WGSL hash sentinel");
+    let expected = format!(
+        "b3:{}",
+        rune_gpu::builtin_spv::source_hash(include_str!("video.wgsl")).to_hex()
+    );
+    assert_eq!(
+        sentinel, expected,
+        "lean WGSL sentinel must match video.wgsl; regenerate surface_vulkan.spv and the sentinel"
+    );
+    rune_gpu::register_builtin_spv_library(spv::LIBRARY, spv::table::ENTRIES);
+    assert!(
+        rune_gpu::lookup_builtin_spv(sentinel).is_some(),
+        "lean WGSL sentinel must resolve in the registered surface SPV archive"
+    );
+}
