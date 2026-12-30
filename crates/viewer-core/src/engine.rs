@@ -96,6 +96,9 @@ pub enum CoreCommand {
     UpdateSettings(AppSettings),
     SaveWindowState(WindowState),
     ClearThumbnailCache,
+    RemoveMissingItem {
+        key: MediaKey,
+    },
     TrimMemory,
     RunExport(ExportRequest),
     Shutdown,
@@ -114,6 +117,10 @@ pub enum CoreEvent {
     FolderItemsBatch {
         path: PathBuf,
         items: Vec<MediaItem>,
+    },
+    FolderItemsRemoved {
+        path: PathBuf,
+        keys: Vec<MediaKey>,
     },
     FolderScanComplete {
         path: PathBuf,
@@ -136,6 +143,10 @@ pub enum CoreEvent {
         pts_ms: u64,
         duration_ms: u64,
         playing: bool,
+    },
+    ItemMissing {
+        key: MediaKey,
+        path: PathBuf,
     },
     FrameEvicted(MediaKey),
     ItemUpdated(MediaItem),
@@ -614,11 +625,21 @@ impl CoreEngine {
                                     &job.path,
                                     job.media_type,
                                 );
-                                if let Ok(img) = res {
-                                    emit(CoreEvent::ThumbnailReady {
-                                        key: job.key.clone(),
-                                        image: Arc::new(img),
-                                    });
+                                match res {
+                                    Ok(img) => {
+                                        emit(CoreEvent::ThumbnailReady {
+                                            key: job.key.clone(),
+                                            image: Arc::new(img),
+                                        });
+                                    }
+                                    Err(_) if !job.path.exists() => {
+                                        let _ = dc.remove(&job.key);
+                                        emit(CoreEvent::ItemMissing {
+                                            key: job.key.clone(),
+                                            path: job.path.clone(),
+                                        });
+                                    }
+                                    Err(_) => {}
                                 }
                                 let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
                                 guard.in_flight_thumbs.remove(&job.key);
@@ -716,6 +737,7 @@ impl CoreEngine {
                             let scan_paths = coord_paths.clone();
                             let scan_gen_ref = Arc::clone(&coord_scan_gen);
                             let scan_emit = Arc::clone(&coord_emit);
+                            let scan_dc = Arc::clone(&coord_dc);
                             let scan_path = path.clone();
                             let _ = thread::Builder::new()
                                 .name("lumen-scan".to_string())
@@ -725,12 +747,17 @@ impl CoreEngine {
                                     else {
                                         return;
                                     };
+                                    let root_readable =
+                                        scan_path.is_dir() && std::fs::read_dir(&scan_path).is_ok();
                                     let mut total = cached_by_path.len();
                                     let files = scan_folder(&scan_path, true);
                                     if scan_gen_ref.load(Ordering::Acquire) != this_scan {
                                         return;
                                     }
 
+                                    let discovered: HashSet<PathBuf> =
+                                        files.iter().map(|f| f.path.clone()).collect();
+                                    let mut live_keys: HashSet<MediaKey> = HashSet::new();
                                     let mut to_ingest: Vec<DiscoveredFile> = Vec::new();
                                     for f in files {
                                         if let Some(existing) = cached_by_path.get(&f.path) {
@@ -751,6 +778,7 @@ impl CoreEngine {
                                                 && existing.height.is_some()
                                                 && !video_needs_reprobe
                                             {
+                                                live_keys.insert(existing.media_key.clone());
                                                 continue;
                                             }
                                         }
@@ -771,6 +799,7 @@ impl CoreEngine {
                                             .upsert_ingested_batch(&parsed)
                                             .unwrap_or(parsed);
                                         for it in &saved {
+                                            live_keys.insert(it.media_key.clone());
                                             if !cached_by_path.contains_key(&it.last_known_path) {
                                                 total += 1;
                                             }
@@ -781,6 +810,39 @@ impl CoreEngine {
                                             scan_emit(CoreEvent::FolderItemsBatch {
                                                 path: scan_path.clone(),
                                                 items: saved,
+                                            });
+                                        }
+                                    }
+
+                                    // Prune rows whose files vanished on disk only when the root folder is
+                                    // mounted and readable, and never prune a key that moved within the folder.
+                                    if root_readable
+                                        && scan_gen_ref.load(Ordering::Acquire) == this_scan
+                                    {
+                                        let mut stale_keys: Vec<MediaKey> = Vec::new();
+                                        let mut stale_paths: Vec<PathBuf> = Vec::new();
+                                        for (cached_path, cached_item) in &cached_by_path {
+                                            if !discovered.contains(cached_path)
+                                                && !live_keys.contains(&cached_item.media_key)
+                                                && !cached_path.exists()
+                                            {
+                                                if !stale_keys.contains(&cached_item.media_key) {
+                                                    stale_keys.push(cached_item.media_key.clone());
+                                                }
+                                                stale_paths.push(cached_path.clone());
+                                            }
+                                        }
+                                        if !stale_keys.is_empty() {
+                                            let _ = scan_store.delete_items_batch(&stale_keys);
+                                            for k in &stale_keys {
+                                                let _ = scan_dc.remove(k);
+                                            }
+                                            for p in &stale_paths {
+                                                cached_by_path.remove(p);
+                                            }
+                                            scan_emit(CoreEvent::FolderItemsRemoved {
+                                                path: scan_path.clone(),
+                                                keys: stale_keys,
                                             });
                                         }
                                     }
@@ -1113,7 +1175,13 @@ impl CoreEngine {
                                 ))),
                             }
                         }
+                        CoreCommand::RemoveMissingItem { key } => {
+                            let _ = store.delete_items_batch(std::slice::from_ref(&key));
+                            let _ = coord_dc.remove(&key);
+                            current_items.retain(|it| it.media_key != key);
+                        }
                         CoreCommand::TrimMemory => {
+                            crate::video::release_cached_tonemapper();
                             trim_heap_memory();
                         }
                         CoreCommand::RunExport(mut req) => {
@@ -1308,6 +1376,9 @@ fn handle_full_job(
                     image: arc_img,
                 });
             }
+        }
+        Err(_) if !path.exists() => {
+            emit(CoreEvent::ItemMissing { key, path });
         }
         Err(err) => {
             emit(CoreEvent::Error(format!(

@@ -107,21 +107,18 @@ pub fn build_fullscreen(s: &AppState) -> El {
     root
 }
 
-fn focus_hairline(key: &'static str, active: bool, alpha: f32) -> El {
-    let show = active && alpha > 0.01;
-    el().key(key)
-        .w_full()
-        .h(2.0)
-        .fill(if show {
-            theme::border_focus_alpha(alpha)
-        } else {
-            Color::TRANSPARENT
-        })
+fn focus_border(active: bool, alpha: f32) -> (f32, Color) {
+    if active && alpha > 0.01 {
+        (1.5, theme::border_focus_alpha(alpha))
+    } else {
+        (1.5, Color::TRANSPARENT)
+    }
 }
 
 fn build_filmstrip(s: &AppState) -> El {
     let focused = s.pillarbox_focus == PillarboxFocusRegion::Filmstrip;
     let focus_alpha = s.keyboard_focus_alpha();
+    let (fb_w, fb_col) = focus_border(focused, focus_alpha);
     let count = s.visible_indices.len();
 
     row()
@@ -130,35 +127,53 @@ fn build_filmstrip(s: &AppState) -> El {
         .h_full()
         .min_h(0.0)
         .fill(theme::bg_surface())
+        .border(fb_w, fb_col)
         .child(
-            col()
+            el().key("filmstrip-panel")
                 .grow(1.0)
                 .h_full()
                 .min_h(0.0)
-                .child(focus_hairline("filmstrip-focus", focused, focus_alpha))
+                .px(9.0)
+                .py(6.0)
+                .scroll(rune::ScrollSpec::default())
+                .on_scroll_offset_state(|s: &mut AppState, pos: rune::ScrollPos, tx: &mut Tx| {
+                    if s.pending_filmstrip_center {
+                        if let Some(it) = s.current_item() {
+                            let key = format!("fs-{}", it.media_key.as_str());
+                            if s.pending_filmstrip_instant {
+                                tx.scroll_center_in_instant("filmstrip-panel", key);
+                            } else {
+                                tx.scroll_center_in("filmstrip-panel", key);
+                            }
+                        }
+                        s.pending_filmstrip_center = false;
+                        s.pending_filmstrip_instant = false;
+                        s.last_filmstrip_thumb_sig = None;
+                        s.request_filmstrip_thumbnails();
+                        return;
+                    }
+                    let view_h = pos.viewport[1].max(600.0);
+                    let first =
+                        ((pos.offset[1].max(0.0) / FILM_ROW_H).floor() as usize).saturating_sub(6);
+                    let last = (((pos.offset[1].max(0.0) + view_h) / FILM_ROW_H).ceil() as usize
+                        + 8)
+                        .min(s.visible_indices.len());
+                    s.request_filmstrip_thumbnails_range(first, last);
+                })
                 .child(
-                    el().key("filmstrip-panel")
+                    col().key("filmstrip-rows")
                         .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .px(9.0)
-                        .py(6.0)
-                        .scroll(rune::ScrollSpec::default())
-                        .child(
-                            col().key("filmstrip-rows")
-                                .w_full()
-                                .virtual_rows(
-                                    count,
-                                    FILM_ROW_H,
-                                    |s: &AppState, i| {
-                                        let k = s
-                                            .item_at_visible(i)
-                                            .map(|it| format!("fs-{}", it.media_key.as_str()))
-                                            .unwrap_or_else(|| format!("fs-{i}"));
-                                        Cow::Owned(k)
-                                    },
-                                    |s: &AppState, i| build_filmstrip_item(s, i),
-                                ),
+                        .virtual_rows(
+                            count,
+                            FILM_ROW_H,
+                            |s: &AppState, i| {
+                                let k = s
+                                    .item_at_visible(i)
+                                    .map(|it| format!("fs-{}", it.media_key.as_str()))
+                                    .unwrap_or_else(|| format!("fs-{i}"));
+                                Cow::Owned(k)
+                            },
+                            |s: &AppState, i| build_filmstrip_item(s, i),
                         ),
                 ),
         )
@@ -173,14 +188,22 @@ fn build_filmstrip_item(s: &AppState, vis_idx: usize) -> El {
 
     let thumb = match s.thumb_for(item) {
         Some((px, baked_rot)) => {
-            let mut img = el().w_full().h_full().pixels_fit(px, SurfaceFit::Fill);
+            let mut img = el()
+                .key("fs-media")
+                .w_full()
+                .h_full()
+                .pixels_fit(px, SurfaceFit::Fill);
             let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
             if rot_delta != 0 {
                 img = img.rotate((rot_delta as f32).to_radians());
             }
             img
         }
-        None => el().w_full().h_full().fill(theme::bg_skeleton()),
+        None => el()
+            .key("fs-media")
+            .w_full()
+            .h_full()
+            .fill(theme::bg_skeleton()),
     };
 
     let mut frame = el()
@@ -221,7 +244,7 @@ fn build_filmstrip_item(s: &AppState, vis_idx: usize) -> El {
                 .fill(theme::bg_hud_pill())
                 .child(
                     text("★".repeat(item.rating as usize))
-                        .font(rune::TextStyle::new(8.5, 600.0))
+                        .font(theme::caption_style())
                         .color(theme::star_gold()),
                 ),
         );
@@ -241,35 +264,117 @@ fn build_filmstrip_item(s: &AppState, vis_idx: usize) -> El {
         .child(frame)
 }
 
-fn build_canvas(s: &AppState, item: &MediaItem) -> El {
-    let scale = s.zoom.effective_scale();
-    let (pan_x, pan_y) = s.zoom.effective_pan();
+fn build_video_element(
+    s: &AppState,
+    item: &MediaItem,
+    scale: f32,
+    pan_x: f32,
+    pan_y: f32,
+    key: &'static str,
+) -> Option<El> {
+    let (vk, player) = s.video_player.as_ref()?;
+    if vk != &item.media_key {
+        return None;
+    }
+    let meta_rot = item.exif_summary.video_rotation_deg.unwrap_or(0);
+    // Rune's Linux GStreamer backend passes Orient::UP, so apply stream rotation + user rotation.
+    let mut rot_deg = (meta_rot + item.rotation_deg) % 360;
+    if let (Some((nw, nh)), Some((iw, ih))) = (player.natural_size(), item.effective_dimensions()) {
+        // If GStreamer already reported rotated dimensions matching the item's upright dims, avoid double-rotating.
+        let natural_landscape = nw >= nh;
+        let item_landscape = iw >= ih;
+        if meta_rot % 180 == 90 && natural_landscape == item_landscape {
+            rot_deg = item.rotation_deg % 360;
+        }
+    }
+    let mut vid = el()
+        .key(key)
+        .video(player, SurfaceFit::Fit)
+        .scale(scale)
+        .scale_motion(rune::Anim::INSTANT)
+        .offset(pan_x, pan_y)
+        .offset_motion(rune::Anim::INSTANT);
+    if rot_deg % 180 == 90 {
+        let box_w = s.zoom.canvas_h.max(200.0);
+        let box_h = s.zoom.canvas_w.max(200.0);
+        vid = vid
+            .w(box_w)
+            .h(box_h)
+            .rotate((rot_deg as f32).to_radians());
+        return Some(el().w_full().h_full().center().child(vid));
+    }
+    vid = vid.w_full().h_full();
+    if rot_deg != 0 {
+        vid = vid.rotate((rot_deg as f32).to_radians());
+    }
+    Some(vid)
+}
 
-    let media_inner = match s.full_for(item) {
-        Some((px, baked_rot)) => {
+fn build_canvas(s: &AppState, item: &MediaItem) -> El {
+    let scale = s.zoom.effective_scale_for(Some(item));
+    let (pan_x, pan_y) = s.zoom.effective_pan_for(item.aspect_ratio(), scale);
+    let [ix, iy, iw, ih] =
+        crate::state::fitted_image_rect(s.zoom.canvas_w, s.zoom.canvas_h, item.aspect_ratio());
+    let _ = ih;
+
+    let media_inner = if item.media_type == MediaType::Video {
+        if let Some(vid) = build_video_element(s, item, scale, pan_x, pan_y, "viewer-video") {
+            vid
+        } else if let Some((px, baked_rot)) = s.full_for(item) {
             let mut m = el()
                 .key("viewer-image")
                 .w_full()
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fit)
                 .scale(scale)
-                .offset(pan_x, pan_y);
+                .scale_motion(rune::Anim::INSTANT)
+                .offset(pan_x, pan_y)
+                .offset_motion(rune::Anim::INSTANT);
             let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
             if rot_delta != 0 {
                 m = m.rotate((rot_delta as f32).to_radians());
             }
             m
+        } else {
+            el().key("viewer-loading")
+                .w_full()
+                .h_full()
+                .center()
+                .child(
+                    text("Loading video…")
+                        .font(theme::body_style())
+                        .color(theme::text_muted()),
+                )
         }
-        None => el()
-            .key("viewer-loading")
-            .w_full()
-            .h_full()
-            .center()
-            .child(
-                text("Loading…")
-                    .font(theme::body_style())
-                    .color(theme::text_muted()),
-            ),
+    } else {
+        match s.full_for(item) {
+            Some((px, baked_rot)) => {
+                let mut m = el()
+                    .key("viewer-image")
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(px, SurfaceFit::Fit)
+                    .scale(scale)
+                    .scale_motion(rune::Anim::INSTANT)
+                    .offset(pan_x, pan_y)
+                    .offset_motion(rune::Anim::INSTANT);
+                let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
+                if rot_delta != 0 {
+                    m = m.rotate((rot_delta as f32).to_radians());
+                }
+                m
+            }
+            None => el()
+                .key("viewer-loading")
+                .w_full()
+                .h_full()
+                .center()
+                .child(
+                    text("Loading…")
+                        .font(theme::body_style())
+                        .color(theme::text_muted()),
+                ),
+        }
     };
 
     // Asymmetric focus styling: intentionally ZERO focus border on the center image canvas.
@@ -286,35 +391,53 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                 s.zoom.canvas_h = rect[3];
             }
         })
-        .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, _tx| {
+        .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut Tx| {
+            s.zoom.pointer_in_canvas = hovered;
+            if !hovered && s.zoom.loupe_active {
+                tx.instant();
+            }
+        })
+        .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, tx: &mut Tx| {
             if ev.cancelled {
                 return false;
             }
             let factor = 1.0 + ev.delta;
             s.zoom.zoom_at(factor, ev.x, ev.y);
             s.request_full_res_1to1_if_zoomed();
+            tx.instant();
             true
         })
-        .on_wheel(|s: &mut AppState, ev, _tx| {
+        .on_wheel(|s: &mut AppState, ev, tx: &mut Tx| {
             if ev.precise && !ev.mods.ctrl && !ev.mods.cmd && s.zoom.scale > 1.01 {
                 s.zoom.pan_by(-ev.dx, -ev.dy);
+                tx.instant();
                 return true;
             }
             s.zoom.zoom_by_wheel(ev.dy, ev.precise, ev.x, ev.y);
             s.request_full_res_1to1_if_zoomed();
+            tx.instant();
             true
         })
-        .on_pointer_move(|s: &mut AppState, p| {
-            if s.zoom.canvas_w > 0.0 && s.zoom.canvas_h > 0.0 {
-                s.zoom.cursor_x = (p.x / s.zoom.canvas_w).clamp(0.0, 1.0);
-                s.zoom.cursor_y = (p.y / s.zoom.canvas_h).clamp(0.0, 1.0);
+        .on_pointer_move_local(|s: &mut AppState, ev: rune::PointerEvent, tx: &mut Tx| {
+            if ev.w > 1.0 && ev.h > 1.0 {
+                s.zoom.canvas_w = ev.w;
+                s.zoom.canvas_h = ev.h;
+                s.zoom.pointer_x = ev.x;
+                s.zoom.pointer_y = ev.y;
+                s.zoom.pointer_in_canvas = true;
+                s.zoom.cursor_x = (ev.x / ev.w).clamp(0.0, 1.0);
+                s.zoom.cursor_y = (ev.y / ev.h).clamp(0.0, 1.0);
+                if s.zoom.loupe_active {
+                    tx.instant();
+                }
             }
         })
-        .on_drag(|s: &mut AppState, drag, _tx| {
+        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| {
             if drag.phase == Phase::Down {
                 s.clear_keyboard_focus();
                 if drag.clicks >= 2 {
                     s.zoom.reset();
+                    tx.instant();
                     return;
                 }
                 drag.data_xy = [s.zoom.pan_x, s.zoom.pan_y];
@@ -322,23 +445,77 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                 s.zoom.pan_x = drag.data_xy[0] + drag.dx;
                 s.zoom.pan_y = drag.data_xy[1] + drag.dy;
                 s.zoom.clamp_pan();
+                tx.instant();
             }
         })
         .child(media_inner);
 
-    let show_loading = s.loading_full_key.as_ref() == Some(&item.media_key) || s.loading_1to1;
+    if let Some(ref err_msg) = s.video_last_failed {
+        if item.media_type == MediaType::Video {
+            viewport = viewport.child(
+                row()
+                    .w_full()
+                    .absolute(0.0, 18.0)
+                    .justify_center()
+                    .px(24.0)
+                    .child(
+                        el().key("video-error-banner")
+                            .px(12.0)
+                            .py(7.0)
+                            .radius(8.0)
+                            .fill(theme::reject_soft())
+                            .border(1.0, theme::reject_red())
+                            .child(
+                                text(format!("Video playback unavailable: {err_msg}"))
+                                    .font(theme::small_style())
+                                    .color(theme::text_primary()),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    if item.is_rejected {
+        let badge_sz = 22.0f32;
+        let bx = (ix + iw - badge_sz - 12.0)
+            .clamp(12.0, (s.zoom.canvas_w - badge_sz - 12.0).max(12.0));
+        let by = (iy + 12.0).clamp(12.0, (s.zoom.canvas_h - badge_sz - 12.0).max(12.0));
+        viewport = viewport.child(
+            el().key("viewer-rejected-badge")
+                .size(badge_sz, badge_sz)
+                .radius(badge_sz * 0.5)
+                .absolute(bx, by)
+                .center()
+                .fill(theme::reject_red())
+                .border(1.0, Color::srgba_u8(255, 255, 255, 72))
+                .child(icons::svg(&icons::CLOSE, 12.0, theme::text_primary())),
+        );
+    }
+
+    let video_loading = item.media_type == MediaType::Video
+        && s.video_player
+            .as_ref()
+            .is_some_and(|(vk, p)| vk == &item.media_key && matches!(p.state(), rune::PlayerState::Loading));
+    let show_loading =
+        s.loading_full_key.as_ref() == Some(&item.media_key) || s.loading_1to1 || video_loading;
     if show_loading {
         let lbl = if s.loading_1to1 {
             "Loading 1:1…"
         } else {
             "Loading…"
         };
+        let pad_r = if item.is_rejected && (ix + iw) > s.zoom.canvas_w - 130.0 && iy < 44.0 {
+            46.0
+        } else {
+            14.0
+        };
         viewport = viewport.child(
             row()
                 .w_full()
                 .absolute(0.0, 14.0)
                 .justify_end()
-                .px(14.0)
+                .pr(pad_r)
+                .pl(14.0)
                 .child(
                     el().key("viewer-loading-pill")
                         .px(10.0)
@@ -357,7 +534,7 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
 
     if s.zoom.loupe_active || s.zoom.scale > 1.02 {
         let label = if s.zoom.loupe_active {
-            "1:1 LOUPE (release z)".to_string()
+            format!("1:1 LOUPE ({:.1}× · release z)", scale)
         } else {
             format!("{:.0}% (double-click to fit)", s.zoom.scale * 100.0)
         };
@@ -385,15 +562,20 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
 }
 
 fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
-    let dur_ms = s
-        .video
-        .duration_ms
-        .max(item.exif_summary.duration_ms.unwrap_or(1000))
-        .max(1);
-    let pts_ms = s.video.pts_ms.min(dur_ms);
-    let frac = (pts_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+    let dur_secs = {
+        let live = s.video_duration_secs();
+        if live > 0.0 {
+            live
+        } else {
+            item.exif_summary.duration_ms.unwrap_or(1_000) as f64 / 1000.0
+        }
+    }
+    .max(0.001);
+    let cur_secs = s.video_current_secs().clamp(0.0, dur_secs);
+    let frac = (cur_secs / dur_secs).clamp(0.0, 1.0) as f32;
+    let is_playing = s.video_is_playing();
 
-    let play_icon = if s.video.playing {
+    let play_icon = if is_playing {
         &icons::PAUSE
     } else {
         &icons::PLAY
@@ -403,7 +585,16 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
     } else {
         &icons::VOLUME_ON
     };
-    let time_label = format!("{} / {}", fmt_ms(pts_ms), fmt_ms(dur_ms));
+    let time_label = format!(
+        "{} / {}",
+        fmt_ms((cur_secs * 1000.0).round() as u64),
+        fmt_ms((dur_secs * 1000.0).round() as u64)
+    );
+
+    const KNOB: f32 = 14.0;
+    const TRACK_H: f32 = 4.0;
+    let track_w = s.video_scrub_track_w.max(80.0);
+    let knob_cx = KNOB * 0.5 + frac * (track_w - KNOB).max(0.0);
 
     col()
         .key("video-scrub-overlay")
@@ -419,7 +610,7 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
                 .key("video-scrub-bar")
                 .w_full()
                 .max_w(720.0)
-                .h(42.0)
+                .h(44.0)
                 .px(12.0)
                 .gap(10.0)
                 .items_center()
@@ -447,7 +638,7 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
                             .items_center()
                             .child(icons::svg(play_icon, 13.0, theme::text_primary()))
                             .child(
-                                text(if s.video.playing { "Pause" } else { "Play" })
+                                text(if is_playing { "Pause" } else { "Play" })
                                     .font(theme::small_style())
                                     .color(theme::text_primary()),
                             ),
@@ -456,19 +647,56 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
                 .child(
                     el().key("video-scrub-track")
                         .grow(1.0)
-                        .h(6.0)
-                        .radius(3.0)
+                        .h(24.0)
                         .cursor(Cursor::Pointer)
-                        .fill(theme::border_strong())
-                        .on_press(|s: &mut AppState, _tx: &mut Tx| {
-                            s.clear_keyboard_focus();
-                            s.seek_video_relative(5_000);
+                        .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+                            if rect[2] > 40.0 && (s.video_scrub_track_w - rect[2]).abs() > 1.0 {
+                                s.video_scrub_track_w = rect[2];
+                            }
+                        })
+                        .on_drag(|s: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+                            let w = drag.w.max(1.0);
+                            if (s.video_scrub_track_w - w).abs() > 1.0 {
+                                s.video_scrub_track_w = w;
+                            }
+                            let f = ((drag.x - KNOB * 0.5) / (w - KNOB).max(1.0)).clamp(0.0, 1.0)
+                                as f64;
+                            let dur = s.video_duration_secs().max(0.001);
+                            let target = f * dur;
+                            match drag.phase {
+                                Phase::Down | Phase::Move => {
+                                    s.clear_keyboard_focus();
+                                    s.video_scrub_target = Some(target);
+                                    s.seek_video_to(target, true);
+                                    tx.instant();
+                                }
+                                Phase::Up => {
+                                    s.video_scrub_target = None;
+                                    s.seek_video_to(target, false);
+                                }
+                            }
                         })
                         .child(
-                            el().h_full()
-                                .w(frac * 360.0)
-                                .radius(3.0)
+                            el().w_full()
+                                .h(TRACK_H)
+                                .radius(TRACK_H * 0.5)
+                                .absolute(0.0, (24.0 - TRACK_H) * 0.5)
+                                .fill(theme::border_strong()),
+                        )
+                        .child(
+                            el().w(knob_cx.clamp(0.0, track_w))
+                                .h(TRACK_H)
+                                .radius(TRACK_H * 0.5)
+                                .absolute(0.0, (24.0 - TRACK_H) * 0.5)
                                 .fill(theme::accent_bright()),
+                        )
+                        .child(
+                            el().key("video-scrub-knob")
+                                .size(KNOB, KNOB)
+                                .radius(KNOB * 0.5)
+                                .absolute((knob_cx - KNOB * 0.5).clamp(0.0, (track_w - KNOB).max(0.0)), (24.0 - KNOB) * 0.5)
+                                .fill(theme::text_primary())
+                                .border(1.5, theme::accent()),
                         ),
                 )
                 .child(
@@ -505,6 +733,7 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
 pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
     let focused = s.pillarbox_focus == PillarboxFocusRegion::Inspector;
     let focus_alpha = s.keyboard_focus_alpha();
+    let (fb_w, fb_col) = focus_border(focused, focus_alpha);
     let dual = format_dual_time(
         item.captured_utc_ms,
         item.tz_offset_min,
@@ -652,7 +881,7 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
     };
 
     let time_loc_sec = col()
-        .gap(8.0)
+        .gap(14.0)
         .child(
             row()
                 .gap(8.0)
@@ -684,12 +913,13 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         )
         .child(
             row()
+                .pt(2.0)
                 .gap(8.0)
                 .items_center()
                 .child(icons::svg(&icons::MAP_PIN, 14.0, theme::text_muted()))
                 .child(
                     text(loc_text)
-                        .font(theme::body_style())
+                        .font(theme::title_style())
                         .color(loc_color)
                         .grow(1.0)
                         .truncate()
@@ -697,151 +927,49 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                 ),
         );
 
-    // Interactive culling controls
+    // Interactive culling controls: Stars + optional Reset on Row 1; Fav + Reject + Rotate on Row 2.
     let key_clone = item.media_key.clone();
     let mut stars_row = row().gap(2.0).items_center();
     for star_val in 1..=5u8 {
         let filled = item.rating >= star_val;
         let k = key_clone.clone();
         stars_row = stars_row.child(
-            theme::interactive_subtle(el().key(format!("insp-star-{star_val}")).px(3.0).py(2.0).radius(4.0))
-                .on_press(move |s: &mut AppState| {
-                    s.clear_keyboard_focus();
-                    let cur = s.item_by_key(&k).map(|i| i.rating).unwrap_or(0);
-                    let next = if cur == star_val { 0 } else { star_val as i64 };
-                    s.apply_culling(&k, CullingField::Rating, next);
-                })
-                .child(
-                    text("★")
-                        .font(rune::TextStyle::new(17.0, 600.0))
-                        .color(if filled {
-                            theme::star_gold()
-                        } else {
-                            theme::star_empty()
-                        }),
-                ),
+            theme::interactive_subtle(
+                el().key(format!("insp-star-{star_val}"))
+                    .px(3.0)
+                    .py(2.0)
+                    .radius(4.0),
+            )
+            .on_press(move |s: &mut AppState| {
+                s.clear_keyboard_focus();
+                let cur = s.item_by_key(&k).map(|i| i.rating).unwrap_or(0);
+                let next = if cur == star_val { 0 } else { star_val as i64 };
+                s.apply_culling(&k, CullingField::Rating, next);
+            })
+            .child(
+                text("★")
+                    .font(rune::TextStyle::new(17.0, 600.0))
+                    .color(if filled {
+                        theme::star_gold()
+                    } else {
+                        theme::star_empty()
+                    }),
+            ),
         );
     }
 
-    let fav_key = item.media_key.clone();
-    let rej_key = item.media_key.clone();
-    let rot_key = item.media_key.clone();
-    let rej_cap = s
-        .settings
-        .binding_for(KeyAction::ToggleReject)
-        .keycap_parts()
-        .join("+");
-    let rot_cap = s
-        .settings
-        .binding_for(KeyAction::RotateCw)
-        .keycap_parts()
-        .join("+");
-
-    let mut action_row = row()
-        .gap(6.0)
+    let mut row1 = row()
+        .w_full()
+        .gap(8.0)
         .items_center()
-        .child(
-            theme::interactive_surface(
-                el().key("insp-reject")
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(if item.is_rejected {
-                        theme::reject_soft()
-                    } else {
-                        theme::bg_elevated()
-                    })
-                    .border(
-                        1.0,
-                        if item.is_rejected {
-                            theme::reject_red()
-                        } else {
-                            theme::border_subtle()
-                        },
-                    ),
-                if item.is_rejected {
-                    theme::reject_soft()
-                } else {
-                    theme::bg_hover()
-                },
-                theme::bg_pressed(),
-            )
-            .on_press(move |s: &mut AppState| {
-                s.clear_keyboard_focus();
-                let cur = s
-                    .item_by_key(&rej_key)
-                    .map(|i| i.is_rejected)
-                    .unwrap_or(false);
-                s.apply_culling(&rej_key, CullingField::Rejected, (!cur) as i64);
-            })
-            .child(
-                row()
-                    .gap(4.0)
-                    .items_center()
-                    .child(icons::svg(
-                        &icons::X_CIRCLE,
-                        12.5,
-                        if item.is_rejected {
-                            theme::reject_red()
-                        } else {
-                            theme::text_secondary()
-                        },
-                    ))
-                    .child(
-                        text(if item.is_rejected { "Rejected" } else { "Reject" })
-                            .font(theme::small_style())
-                            .color(if item.is_rejected {
-                                theme::reject_red()
-                            } else {
-                                theme::text_secondary()
-                            }),
-                    )
-                    .child(theme::keycap_inline(&rej_cap)),
-            ),
-        )
-        .child(
-            theme::interactive_surface(
-                el().key("insp-rotate")
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(theme::bg_elevated())
-                    .border(1.0, theme::border_subtle()),
-                theme::bg_hover(),
-                theme::bg_pressed(),
-            )
-            .on_press(move |s: &mut AppState| {
-                s.clear_keyboard_focus();
-                let cur = s
-                    .item_by_key(&rot_key)
-                    .map(|i| i.rotation_deg as i32)
-                    .unwrap_or(0);
-                s.apply_culling(&rot_key, CullingField::Rotation, ((cur + 90) % 360) as i64);
-            })
-            .child(
-                row()
-                    .gap(4.0)
-                    .items_center()
-                    .child(icons::svg(&icons::ROTATE_CW, 12.5, theme::text_secondary()))
-                    .child(
-                        text(if item.rotation_deg > 0 {
-                            format!("{}°", item.rotation_deg)
-                        } else {
-                            "Rotate".to_string()
-                        })
-                        .font(theme::small_style())
-                        .color(theme::text_secondary()),
-                    )
-                    .child(theme::keycap_inline(&rot_cap)),
-            ),
-        );
-
+        .child(stars_row)
+        .child(el().grow(1.0));
     if item.rotation_deg != 0 {
-        action_row = action_row.child(
+        row1 = row1.child(
             theme::interactive_surface(
                 el().key("insp-reset-rotate")
                     .px(7.0)
-                    .py(4.0)
+                    .py(3.5)
                     .radius(5.0)
                     .fill(theme::bg_elevated())
                     .border(1.0, theme::border_subtle()),
@@ -860,80 +988,188 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         );
     }
 
-    let culling_sec = col()
-        .gap(7.0)
-        .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(stars_row)
-                .child(el().grow(1.0))
-                .child(
-                    theme::interactive_surface(
-                        el().key("insp-fav")
-                            .px(8.0)
-                            .py(3.5)
-                            .radius(5.0)
-                            .fill(if item.is_favorite {
-                                theme::bg_active()
-                            } else {
-                                theme::bg_elevated()
-                            })
-                            .border(1.0, theme::border_subtle()),
-                        theme::bg_hover(),
-                        theme::bg_pressed(),
-                    )
-                    .on_press(move |s: &mut AppState| {
-                        s.clear_keyboard_focus();
-                        let cur = s
-                            .item_by_key(&fav_key)
-                            .map(|i| i.is_favorite)
-                            .unwrap_or(false);
-                        s.apply_culling(&fav_key, CullingField::Favorite, (!cur) as i64);
-                    })
-                    .child(
-                        row()
-                            .gap(4.0)
-                            .items_center()
-                            .child(icons::svg(
-                                &icons::HEART,
-                                12.5,
-                                if item.is_favorite {
-                                    theme::heart_coral()
-                                } else {
-                                    theme::text_secondary()
-                                },
-                            ))
-                            .child(
-                                text("Fav")
-                                    .font(theme::small_style())
-                                    .color(if item.is_favorite {
-                                        theme::heart_coral()
-                                    } else {
-                                        theme::text_secondary()
-                                    }),
-                            ),
-                    ),
-                ),
-        )
-        .child(action_row);
+    let fav_key = item.media_key.clone();
+    let rej_key = item.media_key.clone();
+    let rot_key = item.media_key.clone();
+    let rej_cap = s
+        .settings
+        .binding_for(KeyAction::ToggleReject)
+        .keycap_parts()
+        .join("+");
+    let rot_cap = s
+        .settings
+        .binding_for(KeyAction::RotateCw)
+        .keycap_parts()
+        .join("+");
+
+    let fav_btn = theme::interactive_surface(
+        el().key("insp-fav")
+            .px(8.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(if item.is_favorite {
+                Color::srgba_u8(242, 92, 120, 42)
+            } else {
+                theme::bg_elevated()
+            })
+            .border(
+                1.0,
+                if item.is_favorite {
+                    theme::heart_coral()
+                } else {
+                    theme::border_subtle()
+                },
+            ),
+        if item.is_favorite {
+            Color::srgba_u8(242, 92, 120, 56)
+        } else {
+            theme::bg_hover()
+        },
+        theme::bg_pressed(),
+    )
+    .on_press(move |s: &mut AppState| {
+        s.clear_keyboard_focus();
+        let cur = s
+            .item_by_key(&fav_key)
+            .map(|i| i.is_favorite)
+            .unwrap_or(false);
+        s.apply_culling(&fav_key, CullingField::Favorite, (!cur) as i64);
+    })
+    .child(
+        row()
+            .gap(4.0)
+            .items_center()
+            .child(icons::svg(
+                if item.is_favorite {
+                    &icons::HEART_FILLED
+                } else {
+                    &icons::HEART
+                },
+                12.5,
+                if item.is_favorite {
+                    theme::heart_coral()
+                } else {
+                    theme::text_secondary()
+                },
+            ))
+            .child(
+                text("Fav")
+                    .font(theme::small_style())
+                    .color(if item.is_favorite {
+                        theme::heart_coral()
+                    } else {
+                        theme::text_secondary()
+                    }),
+            ),
+    );
+
+    let rej_btn = theme::interactive_surface(
+        el().key("insp-reject")
+            .px(8.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(if item.is_rejected {
+                theme::reject_soft()
+            } else {
+                theme::bg_elevated()
+            })
+            .border(
+                1.0,
+                if item.is_rejected {
+                    theme::reject_red()
+                } else {
+                    theme::border_subtle()
+                },
+            ),
+        if item.is_rejected {
+            theme::reject_soft()
+        } else {
+            theme::bg_hover()
+        },
+        theme::bg_pressed(),
+    )
+    .on_press(move |s: &mut AppState| {
+        s.clear_keyboard_focus();
+        let cur = s
+            .item_by_key(&rej_key)
+            .map(|i| i.is_rejected)
+            .unwrap_or(false);
+        s.apply_culling(&rej_key, CullingField::Rejected, (!cur) as i64);
+    })
+    .child(
+        row()
+            .gap(4.0)
+            .items_center()
+            .child(icons::svg(
+                &icons::X_CIRCLE,
+                12.5,
+                if item.is_rejected {
+                    theme::reject_red()
+                } else {
+                    theme::text_secondary()
+                },
+            ))
+            .child(
+                text(if item.is_rejected { "Rejected" } else { "Reject" })
+                    .font(theme::small_style())
+                    .color(if item.is_rejected {
+                        theme::reject_red()
+                    } else {
+                        theme::text_secondary()
+                    }),
+            )
+            .child(theme::keycap_inline(&rej_cap)),
+    );
+
+    let rot_btn = theme::interactive_surface(
+        el().key("insp-rotate")
+            .px(8.0)
+            .py(5.0)
+            .radius(5.0)
+            .fill(theme::bg_elevated())
+            .border(1.0, theme::border_subtle()),
+        theme::bg_hover(),
+        theme::bg_pressed(),
+    )
+    .on_press(move |s: &mut AppState| {
+        s.clear_keyboard_focus();
+        let cur = s
+            .item_by_key(&rot_key)
+            .map(|i| i.rotation_deg as i32)
+            .unwrap_or(0);
+        s.apply_culling(&rot_key, CullingField::Rotation, ((cur + 90) % 360) as i64);
+    })
+    .child(
+        row()
+            .gap(4.0)
+            .items_center()
+            .child(icons::svg(&icons::ROTATE_CW, 12.5, theme::text_secondary()))
+            .child(
+                text(if item.rotation_deg > 0 {
+                    format!("{}°", item.rotation_deg)
+                } else {
+                    "Rotate".to_string()
+                })
+                .font(theme::small_style())
+                .color(theme::text_secondary()),
+            )
+            .child(theme::keycap_inline(&rot_cap)),
+    );
+
+    let action_row = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(fav_btn)
+        .child(rej_btn)
+        .child(rot_btn);
+
+    let culling_sec = col().gap(8.0).child(row1).child(action_row);
 
     // Camera / Video vertical key-value list with fixed slots (no layout jump across items)
-    let cam = match (item.camera_make.as_deref(), item.camera_model.as_deref()) {
-        (Some(mk), Some(md))
-            if md.to_ascii_lowercase().starts_with(&mk.to_ascii_lowercase()) =>
-        {
-            md.to_string()
-        }
-        (Some(mk), Some(md)) => format!("{mk} {md}"),
-        (Some(mk), None) => mk.to_string(),
-        (None, Some(md)) => md.to_string(),
-        (None, None) => String::new(),
-    };
-    let (cam_text, cam_col) = if cam.is_empty() {
-        ("Unknown camera".to_string(), theme::text_muted())
-    } else {
-        (cam, theme::text_primary())
+    let (cam_text, cam_col) = match item.camera_display_name() {
+        Some(cam) => (cam, theme::text_primary()),
+        None => ("Unknown camera".to_string(), theme::text_muted()),
     };
     let cam_icon = if item.media_type == MediaType::Video {
         &icons::VIDEO
@@ -1012,10 +1248,11 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                 theme::bg_hover(),
                 theme::bg_pressed(),
             )
-            .on_press(|s: &mut AppState| {
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.clear_keyboard_focus();
                 s.shortcuts_search.clear();
                 s.modal = Modal::Shortcuts;
+                tx.focus_when_shown("shortcuts-search", false);
             })
             .child(
                 row()
@@ -1079,29 +1316,24 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         .h_full()
         .min_h(0.0)
         .fill(theme::bg_surface())
+        .border(fb_w, fb_col)
         .child(el().w(1.0).h_full().fill(theme::border_subtle()))
         .child(
             col()
                 .grow(1.0)
                 .h_full()
                 .min_h(0.0)
-                .child(focus_hairline("inspector-focus", focused, focus_alpha))
+                .px(14.0)
+                .py(12.0)
                 .child(
                     col()
                         .grow(1.0)
                         .min_h(0.0)
-                        .px(14.0)
-                        .py(12.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_h(0.0)
-                                .scroll(rune::ScrollSpec::default())
-                                .child(body),
-                        )
-                        .child(hairline())
-                        .child(footer),
-                ),
+                        .scroll(rune::ScrollSpec::default())
+                        .child(body),
+                )
+                .child(hairline())
+                .child(footer),
         )
 }
 

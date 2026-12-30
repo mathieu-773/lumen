@@ -529,7 +529,7 @@ fn icc_display_p3_transform_and_rotation_and_thumb_lru() {
     let cache = DiskThumbCache::new(tmp.path().join("thumbs"), 1);
     let key = MediaKey("100_abcdef01".into());
     let thumb = get_or_generate_thumbnail(&cache, &key, &png_path, MediaType::Image).unwrap();
-    assert_eq!(thumb.width.max(thumb.height), 600);
+    assert_eq!(thumb.width.max(thumb.height), 640);
     assert!(cache.contains(&key));
 }
 
@@ -767,30 +767,36 @@ fn benchmark_real_test_media() {
 }
 
 #[test]
-fn disk_thumb_cache_v3_purges_legacy_v1_and_v2_dirs() {
+fn disk_thumb_cache_v4_purges_legacy_v1_v2_and_v3_dirs() {
     let tmp = TempDir::new().unwrap();
     let base = tmp.path().join("thumbs");
     let legacy_v1_dir = base.join("ab");
     let legacy_v2_dir = base.join("v2");
+    let legacy_v3_dir = base.join("v3");
     let unrelated_dir = base.join("notes");
     fs::create_dir_all(&legacy_v1_dir).unwrap();
     fs::create_dir_all(&legacy_v2_dir).unwrap();
+    fs::create_dir_all(&legacy_v3_dir).unwrap();
     fs::create_dir_all(&unrelated_dir).unwrap();
     fs::write(legacy_v1_dir.join("old.webp"), b"stale1").unwrap();
     fs::write(legacy_v2_dir.join("old2.webp"), b"stale2").unwrap();
+    fs::write(legacy_v3_dir.join("old3.webp"), b"stale3").unwrap();
     fs::write(unrelated_dir.join("keep.txt"), b"keep").unwrap();
 
     let cache = DiskThumbCache::new(base.clone(), 16);
     assert!(!legacy_v1_dir.exists(), "legacy v1 2-hex cache dir must be purged");
     assert!(!legacy_v2_dir.exists(), "legacy v2 cache dir must be purged");
+    assert!(!legacy_v3_dir.exists(), "legacy v3 cache dir must be purged");
     assert!(unrelated_dir.exists(), "unrelated dirs must stay untouched");
 
     let key = MediaKey("42_cdef1234".into());
     cache.put(&key, b"newwebp").unwrap();
     let stored = cache.path_for(&key);
-    assert!(stored.starts_with(base.join("v3")));
+    assert!(stored.starts_with(base.join("v4")));
     assert!(stored.is_file());
     assert_eq!(cache.get(&key).unwrap(), b"newwebp");
+    assert!(cache.remove(&key));
+    assert!(!stored.exists());
 }
 
 #[test]
@@ -1100,4 +1106,116 @@ fn video_meta_extracts_android_xiaomi_mdta_camera_atoms() {
     assert_eq!(meta.camera_make.as_deref(), Some("Xiaomi"));
     assert_eq!(meta.camera_model.as_deref(), Some("Xiaomi 15"));
 }
+
+#[test]
+fn camera_display_name_deduplicates_nikon_and_brands() {
+    use viewer_core::model::format_camera_name;
+
+    assert_eq!(
+        format_camera_name(Some("NIKON CORPORATION"), Some("NIKON D5300")).as_deref(),
+        Some("Nikon D5300")
+    );
+    assert_eq!(
+        format_camera_name(Some("FUJIFILM"), Some("X-T20")).as_deref(),
+        Some("Fujifilm X-T20")
+    );
+    assert_eq!(
+        format_camera_name(Some("Xiaomi"), Some("Xiaomi 15")).as_deref(),
+        Some("Xiaomi 15")
+    );
+    assert_eq!(
+        format_camera_name(Some("SONY"), Some("ILCE-7M4")).as_deref(),
+        Some("Sony ILCE-7M4")
+    );
+    assert_eq!(
+        format_camera_name(None, Some("NIKON D850")).as_deref(),
+        Some("Nikon D850")
+    );
+}
+
+#[test]
+fn scan_prunes_deleted_files_from_db_and_preserves_existing() {
+    use viewer_core::engine::{CoreCommand, CoreEngine, CoreEvent};
+    use viewer_core::paths::LumenPaths;
+
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("media");
+    let root_dir = tmp.path().join("lumen-root");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::create_dir_all(&root_dir).unwrap();
+
+    let img_a = media_dir.join("keep.png");
+    let img_b = media_dir.join("delete_me.png");
+    let sample_a = image::RgbaImage::from_fn(64, 64, |x, y| {
+        image::Rgba([(x * 3) as u8, (y * 3) as u8, 80, 255])
+    });
+    let sample_b = image::RgbaImage::from_fn(64, 64, |x, y| {
+        image::Rgba([200, (x * 2) as u8, (y * 2) as u8, 255])
+    });
+    sample_a.save(&img_a).unwrap();
+    sample_b.save(&img_b).unwrap();
+
+    let paths = LumenPaths::from_root(&root_dir);
+    let engine = CoreEngine::start(paths.clone(), Arc::new(|| {}));
+    engine.send(CoreCommand::OpenFolder {
+        path: media_dir.clone(),
+        include_subfolders: true,
+    });
+
+    // Wait for first scan to index both images.
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let mut first_total = None;
+    while Instant::now() < deadline {
+        for ev in engine.drain_events() {
+            if let CoreEvent::FolderScanComplete { total_items, .. } = ev {
+                first_total = Some(total_items);
+            }
+        }
+        if first_total.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(first_total, Some(2));
+
+    let (deleted_key, _) = compute_media_key(&img_b).unwrap();
+    fs::remove_file(&img_b).unwrap();
+
+    // Re-open folder to trigger reconciliation and verify pruning.
+    engine.send(CoreCommand::OpenFolder {
+        path: media_dir.clone(),
+        include_subfolders: true,
+    });
+    let deadline2 = Instant::now() + std::time::Duration::from_secs(10);
+    let mut removed_keys = Vec::new();
+    let mut second_total = None;
+    while Instant::now() < deadline2 {
+        for ev in engine.drain_events() {
+            match ev {
+                CoreEvent::FolderItemsRemoved { keys, .. } => removed_keys.extend(keys),
+                CoreEvent::FolderScanComplete { total_items, .. } => {
+                    second_total = Some(total_items);
+                }
+                _ => {}
+            }
+        }
+        if second_total.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    drop(engine);
+
+    assert!(
+        removed_keys.contains(&deleted_key),
+        "expected deleted key {deleted_key} in FolderItemsRemoved, got {removed_keys:?}"
+    );
+    assert_eq!(second_total, Some(1));
+
+    let store = LibraryStore::open(paths.db_path()).unwrap();
+    let remaining = store.list_items_under_folder(&media_dir).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].last_known_path, img_a);
+}
+
 

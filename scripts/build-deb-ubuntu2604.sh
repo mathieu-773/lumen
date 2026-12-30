@@ -126,13 +126,14 @@ Section: graphics
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: ${SHLIBS}, libvulkan1, libxkbcommon0, libwayland-client0, libxkbcommon-x11-0
-Recommends: libheif-plugin-ffmpegdec, libheif-plugin-libde265, libheif-plugin-dav1d, libheif-plugin-aomdec, mesa-vulkan-drivers, mesa-va-drivers
+Depends: ${SHLIBS}, libvulkan1, libxkbcommon0, libwayland-client0, libxkbcommon-x11-0, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav
+Recommends: libheif-plugin-ffmpegdec, libheif-plugin-libde265, libheif-plugin-dav1d, libheif-plugin-aomdec, mesa-vulkan-drivers, mesa-va-drivers, gstreamer1.0-pipewire
 Maintainer: Lumen Developers <noreply@example.com>
 Homepage: https://github.com/mathieu-773/lumen
 Description: Fast, keyboard-first, non-destructive Linux photo & video viewer
  Native Rust photo and video viewer built on Rune (Vulkan/Wayland/X11), SQLite,
- libheif, ffmpeg (VA-API), libplacebo, lcms2, and offline GeoNames geocoding.
+ GStreamer/VA-API DMA-BUF video playback, libheif, ffmpeg, libplacebo, lcms2,
+ and offline GeoNames geocoding.
 EOF
 
     dpkg-deb -Zxz -z9 --build --root-owner-group "${STAGE}" "/src/dist/${DEB_NAME}"

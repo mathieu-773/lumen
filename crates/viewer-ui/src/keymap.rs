@@ -19,6 +19,9 @@ fn dispatch_action(s: &mut AppState, action: KeyAction, tx: &mut Tx) -> bool {
         }
         KeyAction::ToggleSidebars => {
             s.toggle_sidebars();
+            if matches!(s.view_mode, ViewMode::Pillarbox) && s.pillarbox_sidebars_visible().0 {
+                tx.wake_after(std::time::Duration::from_millis(16));
+            }
             true
         }
         KeyAction::Compare => {
@@ -138,15 +141,45 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // 1. Global quit & undo/redo & modals (work in any view).
+    // 1. Global quit, command palette, rescan, settings, undo/redo & modals (work in any view).
     if ev.is_command('q') {
         s.persist_window_state();
         tx.quit();
         return true;
     }
+    if (ev.is_command('p') || (ctrl_or_cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("p"))))
+        && shift
+    {
+        if s.modal == Modal::CommandPalette {
+            s.palette_search.clear();
+            s.palette_selected = 0;
+            s.modal = Modal::None;
+        } else {
+            s.recording_shortcut = None;
+            s.shortcuts_search.clear();
+            s.palette_search.clear();
+            s.palette_selected = 0;
+            s.modal = Modal::CommandPalette;
+            tx.focus_when_shown("palette-search", false);
+        }
+        return true;
+    }
+    if ev.key == Key::Function(5)
+        || ((ev.is_command('r')
+            || (ctrl_or_cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("r"))))
+            && shift)
+    {
+        s.rescan_current_folder();
+        s.show_toast("Rescanning folder…", 1.8);
+        return true;
+    }
     if ev.is_command(',') {
         if s.modal == Modal::Shortcuts {
             s.shortcuts_search.clear();
+        }
+        if s.modal == Modal::CommandPalette {
+            s.palette_search.clear();
+            s.palette_selected = 0;
         }
         s.modal = if s.modal == Modal::Settings {
             Modal::None
@@ -155,8 +188,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         };
         return true;
     }
-    // Shortcuts modal with live search bar: Esc clears query first, then closes;
-    // all other keys (including `?` and letters) fall through to `text_input`.
+    // Shortcuts modal with live search bar: `/` focuses search, Esc clears query first then closes.
     if s.modal == Modal::Shortcuts {
         if ev.key == Key::Escape {
             if !s.shortcuts_search.text.is_empty() {
@@ -165,6 +197,54 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.recording_shortcut = None;
                 s.modal = Modal::None;
             }
+            return true;
+        }
+        if matches!(&ev.key, Key::Text(t) if t == "/")
+            && !ctrl_or_cmd
+            && !alt
+            && tx.focused() != Some("shortcuts-search")
+        {
+            tx.focus("shortcuts-search", false);
+            return true;
+        }
+        return false;
+    }
+    // Command palette modal: Esc clears then closes, arrows/Ctrl+J/K select, Enter runs.
+    if s.modal == Modal::CommandPalette {
+        let count = crate::views::modals::command_palette_match_count(s);
+        if ev.key == Key::Escape {
+            if !s.palette_search.text.is_empty() {
+                s.palette_search.clear();
+                s.palette_selected = 0;
+            } else {
+                s.modal = Modal::None;
+            }
+            return true;
+        }
+        if ev.key == Key::Up
+            || ev.is_command('k')
+            || (ctrl_or_cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k")))
+        {
+            if count > 0 {
+                s.palette_selected = if s.palette_selected == 0 {
+                    count - 1
+                } else {
+                    s.palette_selected - 1
+                };
+            }
+            return true;
+        }
+        if ev.key == Key::Down
+            || ev.is_command('j')
+            || (ctrl_or_cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("j")))
+        {
+            if count > 0 {
+                s.palette_selected = (s.palette_selected + 1) % count;
+            }
+            return true;
+        }
+        if ev.key == Key::Enter {
+            crate::views::modals::execute_selected_command(s, tx);
             return true;
         }
         return false;
@@ -240,6 +320,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.recording_shortcut = None;
         s.shortcuts_search.clear();
         s.modal = Modal::Shortcuts;
+        tx.focus_when_shown("shortcuts-search", false);
         return true;
     }
 
@@ -281,6 +362,10 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 Key::Text(t) if t == "q" && !shift => {
                     s.toggle_quick_preview();
+                    return true;
+                }
+                Key::Text(t) if t == "d" && !shift => {
+                    s.toggle_reject_active();
                     return true;
                 }
                 Key::Enter => {
@@ -367,6 +452,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if in_viewer {
         if ev.is_command('0') {
             s.zoom.reset();
+            tx.instant();
             return true;
         }
         if !ctrl_or_cmd && !alt {
@@ -374,11 +460,13 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.zoom
                     .zoom_at(1.25, s.zoom.canvas_w * 0.5, s.zoom.canvas_h * 0.5);
                 s.request_full_res_1to1_if_zoomed();
+                tx.instant();
                 return true;
             }
             if matches!(&ev.key, Key::Text(t) if t == "-") {
                 s.zoom
                     .zoom_at(1.0 / 1.25, s.zoom.canvas_w * 0.5, s.zoom.canvas_h * 0.5);
+                tx.instant();
                 return true;
             }
         }
@@ -428,6 +516,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !s.zoom.loupe_active {
             s.zoom.loupe_active = true;
             s.request_full_res_1to1_if_zoomed();
+            tx.instant();
         }
         return true;
     }
@@ -498,6 +587,26 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.apply_culling(&key, CullingField::Rating, rating);
                 }
                 return true;
+            }
+            Key::Text(t) if t == "d" && !shift => {
+                s.toggle_reject_active();
+                return true;
+            }
+            Key::Text(t) if t == "," && !shift && in_viewer => {
+                if s.current_item()
+                    .is_some_and(|i| i.media_type == viewer_core::model::MediaType::Video)
+                {
+                    s.step_video_frame(-1);
+                    return true;
+                }
+            }
+            Key::Text(t) if t == "." && !shift && in_viewer => {
+                if s.current_item()
+                    .is_some_and(|i| i.media_type == viewer_core::model::MediaType::Video)
+                {
+                    s.step_video_frame(1);
+                    return true;
+                }
             }
             Key::Text(t) if t == " " => {
                 if matches!(s.view_mode, ViewMode::Gallery) {
@@ -611,10 +720,11 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-pub fn handle_key_up(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+pub fn handle_key_up(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("z")) {
         if s.zoom.loupe_active {
             s.zoom.loupe_active = false;
+            tx.instant();
             return true;
         }
     }

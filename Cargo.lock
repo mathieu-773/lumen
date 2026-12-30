@@ -1588,6 +1588,8 @@ dependencies = [
  "rune-image",
  "rune-json",
  "rune-layout",
+ "rune-media-av",
+ "rune-media-surface",
  "rune-motion",
  "rune-objc",
  "rune-paint",
@@ -1682,6 +1684,7 @@ dependencies = [
  "rune-host",
  "rune-image",
  "rune-json",
+ "rune-media-av",
  "rune-motion",
  "rune-preview",
  "rune-runtime",
@@ -1773,6 +1776,8 @@ dependencies = [
  "rune-gpu",
  "rune-image",
  "rune-json",
+ "rune-media-av",
+ "rune-media-surface",
  "rune-motion",
  "rune-objc",
  "rune-paint",
@@ -1819,6 +1824,38 @@ source = "git+https://github.com/anomalyco/rune?rev=ed8d5b0e8735fcee7791ce223667
 name = "rune-layout"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=ed8d5b0e8735fcee7791ce223667159d1264e7cc#ed8d5b0e8735fcee7791ce223667159d1264e7cc"
+
+[[package]]
+name = "rune-media-av"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=ed8d5b0e8735fcee7791ce223667159d1264e7cc#ed8d5b0e8735fcee7791ce223667159d1264e7cc"
+dependencies = [
+ "bytemuck",
+ "libc",
+ "rune-core",
+ "rune-dbus",
+ "rune-gpu",
+ "rune-image",
+ "rune-media-surface",
+ "rune-objc",
+ "rune-staging",
+ "rune-win32",
+]
+
+[[package]]
+name = "rune-media-surface"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=ed8d5b0e8735fcee7791ce223667159d1264e7cc#ed8d5b0e8735fcee7791ce223667159d1264e7cc"
+dependencies = [
+ "bytemuck",
+ "libc",
+ "rune-core",
+ "rune-gpu",
+ "rune-image",
+ "rune-objc",
+ "rune-staging",
+ "rune-win32",
+]
 
 [[package]]
 name = "rune-motion"
@@ -1921,6 +1958,7 @@ dependencies = [
  "rune-image",
  "rune-json",
  "rune-layout",
+ "rune-media-surface",
  "rune-motion",
  "rune-paint",
  "rune-present",
@@ -1956,6 +1994,7 @@ dependencies = [
  "rune-el",
  "rune-image",
  "rune-layout",
+ "rune-media-surface",
  "rune-motion",
  "rune-paint",
  "rune-present",
@@ -2722,7 +2761,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "cc",
@@ -2756,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "viewer-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "flume",

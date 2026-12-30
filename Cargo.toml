@@ -6,15 +6,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
 # Pinned anomalyco/rune dev commit (keep exact same URL and rev across every Rune dependency).
-# Default features pull in ~55 crates/codecs (spellcheck, hunspell, media, devtools, SVG, etc.).
-# Keep only the Linux runtime features Lumen actually uses.
+# Default features pull in ~55 crates/codecs (spellcheck, hunspell, devtools, SVG, etc.).
+# Keep only the Linux runtime features Lumen actually uses (plus "media" for GStreamer/DMA-BUF video).
 rune = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", default-features = false, features = [
     "full-runtime",
     "direct-vulkan",
@@ -30,6 +30,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791c
     "native-file-dialog",
     "x11",
     "cpu-boot",
+    "media",
 ] }
 
 # Core media, metadata, geocoding, persistence, and logging crates.

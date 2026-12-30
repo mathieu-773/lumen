@@ -94,21 +94,18 @@ pub fn build_gallery(s: &AppState) -> El {
     root.child(grid_area)
 }
 
-fn focus_hairline(key: &'static str, active: bool, alpha: f32) -> El {
-    let show = active && alpha > 0.01;
-    el().key(key)
-        .w_full()
-        .h(2.0)
-        .fill(if show {
-            theme::border_focus_alpha(alpha)
-        } else {
-            Color::TRANSPARENT
-        })
+fn focus_border(active: bool, alpha: f32) -> (f32, Color) {
+    if active && alpha > 0.01 {
+        (1.5, theme::border_focus_alpha(alpha))
+    } else {
+        (1.5, Color::TRANSPARENT)
+    }
 }
 
 fn build_toolbar(s: &AppState) -> El {
     let focused = s.gallery_focus == GalleryFocusRegion::Toolbar;
     let focus_alpha = s.keyboard_focus_alpha();
+    let (fb_w, fb_col) = focus_border(focused, focus_alpha);
 
     let (folder_title, folder_path) = match s.current_folder.as_ref() {
         Some(p) => {
@@ -139,7 +136,11 @@ fn build_toolbar(s: &AppState) -> El {
     let subfolder_btn = toolbar_icon_btn(
         "btn-subfolders",
         &icons::FOLDER_TREE,
-        Some(if s.include_subfolders { "Sub: On" } else { "Sub: Off" }),
+        Some(if s.include_subfolders {
+            "Subfolders: On"
+        } else {
+            "Subfolders: Off"
+        }),
         s.include_subfolders,
     )
     .on_press(|s: &mut AppState| {
@@ -266,10 +267,11 @@ fn build_toolbar(s: &AppState) -> El {
             });
 
     let shortcuts_btn = toolbar_icon_btn("btn-shortcuts", &icons::KEYBOARD, None, false).on_press(
-        |s: &mut AppState| {
+        |s: &mut AppState, tx: &mut Tx| {
             s.clear_keyboard_focus();
             s.shortcuts_search.clear();
             s.modal = Modal::Shortcuts;
+            tx.focus_when_shown("shortcuts-search", false);
         },
     );
 
@@ -284,7 +286,7 @@ fn build_toolbar(s: &AppState) -> El {
         .key("gallery-toolbar")
         .w_full()
         .fill(theme::bg_surface())
-        .child(focus_hairline("gallery-toolbar-focus", focused, focus_alpha))
+        .border(fb_w, fb_col)
         .child(
             row()
                 .w_full()
@@ -340,6 +342,7 @@ fn build_toolbar(s: &AppState) -> El {
 fn build_filter_bar(s: &AppState) -> El {
     let focused = s.gallery_focus == GalleryFocusRegion::Filters;
     let focus_alpha = s.keyboard_focus_alpha();
+    let (fb_w, fb_col) = focus_border(focused, focus_alpha);
     let is_all = s.filter.is_all();
     let hide_rej = s.filter.reject == RejectFilter::HideRejected;
     let only_rej = s.filter.reject == RejectFilter::RejectedOnly;
@@ -367,7 +370,7 @@ fn build_filter_bar(s: &AppState) -> El {
         .key("gallery-filter-bar")
         .w_full()
         .fill(theme::bg_surface())
-        .child(focus_hairline("gallery-filter-focus", focused, focus_alpha))
+        .border(fb_w, fb_col)
         .child(
             row()
                 .w_full()
@@ -492,20 +495,20 @@ fn build_filter_bar(s: &AppState) -> El {
                             .py(3.5)
                             .radius(12.0)
                             .fill(if date_on {
-                                theme::accent_soft()
+                                theme::bg_active()
                             } else {
                                 theme::bg_elevated()
                             })
                             .border(
                                 1.0,
                                 if date_on {
-                                    theme::accent()
+                                    theme::border_strong()
                                 } else {
                                     theme::border_subtle()
                                 },
                             ),
                         if date_on {
-                            theme::accent_soft()
+                            theme::bg_active_hover()
                         } else {
                             theme::bg_hover()
                         },
@@ -666,6 +669,7 @@ fn build_grid(s: &AppState) -> El {
                     if cols != s.gallery_cols || (s.gallery_grid_w - rect[2]).abs() > 2.0 {
                         s.gallery_cols = cols;
                         s.gallery_grid_w = rect[2];
+                        s.rebuild_scrubber_cache();
                     }
                 }
             })
@@ -701,6 +705,7 @@ fn build_grid(s: &AppState) -> El {
                     if cols != s.gallery_cols || (s.gallery_grid_w - rect[2]).abs() > 2.0 {
                         s.gallery_cols = cols;
                         s.gallery_grid_w = rect[2];
+                        s.rebuild_scrubber_cache();
                     }
                 }
             })
@@ -785,7 +790,36 @@ fn build_section_header(s: &AppState, sec_idx: usize) -> El {
     let Some(sec) = s.sections.get(sec_idx) else {
         return el().h(SECTION_HDR_H).w_full();
     };
-    row()
+    let count_str = if sec.indices.len() == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{} items", theme::format_thousands(sec.indices.len()))
+    };
+    if sec.is_location_subdivider {
+        return row()
+            .w_full()
+            .h(SECTION_HDR_H)
+            .px(4.0)
+            .items_center()
+            .gap(8.0)
+            .fill(theme::bg_canvas())
+            .child(icons::svg(&icons::MAP_PIN, 12.5, theme::text_muted()))
+            .child(
+                text(sec.label.clone())
+                    .font(theme::body_medium_style())
+                    .color(theme::text_secondary())
+                    .truncate()
+                    .shrink(),
+            )
+            .child(el().grow(1.0).h(1.0).fill(theme::border_subtle()))
+            .child(
+                text(count_str)
+                    .font(theme::small_style())
+                    .color(theme::text_muted()),
+            );
+    }
+
+    let mut hdr = row()
         .w_full()
         .h(SECTION_HDR_H)
         .px(4.0)
@@ -798,12 +832,34 @@ fn build_section_header(s: &AppState, sec_idx: usize) -> El {
                 .color(theme::text_primary())
                 .truncate()
                 .shrink(),
-        )
-        .child(
-            text(format!("{} items", theme::format_thousands(sec.indices.len())))
-                .font(theme::small_style())
-                .color(theme::text_muted()),
-        )
+        );
+    if let Some(ref locs) = sec.locations_summary {
+        hdr = hdr
+            .child(
+                text("·")
+                    .font(theme::small_style())
+                    .color(theme::text_muted()),
+            )
+            .child(
+                row()
+                    .gap(4.0)
+                    .items_center()
+                    .shrink()
+                    .child(icons::svg(&icons::MAP_PIN, 12.5, theme::text_muted()))
+                    .child(
+                        text(locs.clone())
+                            .font(theme::body_medium_style())
+                            .color(theme::text_secondary())
+                            .truncate()
+                            .shrink(),
+                    ),
+            );
+    }
+    hdr.child(
+        text(count_str)
+            .font(theme::small_style())
+            .color(theme::text_muted()),
+    )
 }
 
 fn build_justified_row(s: &AppState, row_idx: usize) -> El {
@@ -1094,39 +1150,42 @@ fn build_tile_inner(
         .child(halo)
 }
 
-/// Proportional, adaptive Google-Photos / Immich-style timeline scrollbar rail.
+/// Seamless Immich / Google-Photos-style content-density timeline scrollbar rail.
 fn build_smart_scrubber(s: &AppState) -> El {
-    let ticks = s.build_smart_scrubber_ticks();
+    let ticks = &s.scrubber_cache.major_ticks;
+    let bins = &s.scrubber_cache.bins;
     let rail_h = s.scrubber_rail_h.max(200.0);
-    let total_h = s.gallery_total_height().max(1.0);
-    let max_scroll = s.gallery_max_scroll_y();
+    let total_h = s.scrubber_cache.total_h.max(s.gallery_total_height()).max(1.0);
+    let max_scroll = (total_h - s.gallery_viewport_h).max(0.0);
     let scroll_frac = if max_scroll > 0.5 {
         (s.gallery_scroll_y / max_scroll).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let thumb_h = ((s.gallery_viewport_h / total_h) * rail_h).clamp(20.0, (rail_h * 0.45).max(20.0));
-    let thumb_y = (scroll_frac * (rail_h - thumb_h).max(0.0)).clamp(0.0, (rail_h - thumb_h).max(0.0));
+    let thumb_y = (scroll_frac * (rail_h - 4.0).max(0.0)).clamp(0.0, (rail_h - 4.0).max(0.0));
 
     let mut rail = el()
         .key("date-scrubber")
         .w(SCRUBBER_W)
         .h_full()
-        .fill(theme::bg_surface())
+        .fill(Color::TRANSPARENT)
         .cursor(Cursor::Pointer)
         .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
             if rect[3] > 60.0 && (s.scrubber_rail_h - rect[3]).abs() > 2.0 {
                 s.scrubber_rail_h = rect[3];
+                s.rebuild_scrubber_cache();
             }
         })
-        .on_hover_change(|s: &mut AppState, hovered: bool, _tx: &mut Tx| {
+        .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut Tx| {
             if !hovered && !s.scrubber_dragging {
                 s.scrubber_hover_frac = None;
+                tx.instant();
             }
         })
-        .on_pointer_move_local(|s: &mut AppState, ev: PointerEvent, _tx: &mut Tx| {
+        .on_pointer_move_local(|s: &mut AppState, ev: PointerEvent, tx: &mut Tx| {
             if ev.h > 1.0 {
                 s.scrubber_hover_frac = Some((ev.y / ev.h).clamp(0.0, 1.0));
+                tx.instant();
             }
         })
         .on_drag(|s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
@@ -1138,7 +1197,9 @@ fn build_smart_scrubber(s: &AppState) -> El {
                     s.scrubber_hover_frac = Some(frac);
                     let y = s.scroll_y_for_scrubber_frac(frac);
                     s.gallery_scroll_y = y;
+                    s.last_thumb_scroll_y = y;
                     tx.scroll_to_instant("gallery-scroll", 0.0, y);
+                    tx.instant();
                     s.request_thumbnails_for_viewport();
                 }
                 Phase::Move => {
@@ -1146,85 +1207,85 @@ fn build_smart_scrubber(s: &AppState) -> El {
                     let y = s.scroll_y_for_scrubber_frac(frac);
                     s.gallery_scroll_y = y;
                     tx.scroll_to_instant("gallery-scroll", 0.0, y);
-                    s.request_thumbnails_for_viewport();
+                    tx.instant();
+                    // Throttle thumbnail decode churn during fast drags; flush immediately on Up.
+                    if (y - s.last_thumb_scroll_y).abs() >= 180.0 {
+                        s.last_thumb_scroll_y = y;
+                        s.request_thumbnails_for_viewport();
+                    }
                 }
                 Phase::Up => {
                     s.scrubber_dragging = false;
+                    s.last_thumb_scroll_y = s.gallery_scroll_y;
+                    tx.instant();
                     s.request_thumbnails_for_viewport();
                 }
             }
         });
 
-    // Subtle left hairline separating rail from grid.
-    rail = rail.child(
-        el().w(1.0)
-            .h_full()
-            .absolute(0.0, 0.0)
-            .fill(theme::border_subtle()),
-    );
-
-    // Slim proportional track line near right edge.
-    rail = rail.child(
-        el().w(2.0)
-            .h_full()
-            .absolute(SCRUBBER_W - 6.0, 0.0)
-            .fill(theme::border_subtle()),
-    );
-
-    // Adaptive ticks (major year/month/week labels + minor dots).
-    for (ti, tick) in ticks.iter().enumerate() {
-        let top = (tick.frac * (rail_h - 18.0)).clamp(2.0, (rail_h - 18.0).max(2.0));
-        if tick.is_major {
-            if let Some(ref lbl) = tick.label {
-                rail = rail.child(
-                    row()
-                        .key(format!("scrub-maj-{ti}"))
-                        .w(SCRUBBER_W - 8.0)
-                        .absolute(2.0, top)
-                        .justify_end()
-                        .items_center()
-                        .gap(3.0)
-                        .child(
-                            text(lbl.clone())
-                                .font(rune::TextStyle::new(9.5, 600.0))
-                                .color(theme::text_secondary())
-                                .truncate(),
-                        )
-                        .child(el().w(4.0).h(1.5).fill(theme::border_strong())),
-                );
+    // Subtle 72-bin content-density histogram ruler ticks blended over canvas background.
+    let bin_count = bins.len();
+    if bin_count > 0 {
+        for (bi, &density) in bins.iter().enumerate() {
+            if density <= 0.01 {
+                continue;
             }
-        } else {
+            let by = ((bi as f32 + 0.5) / bin_count as f32) * (rail_h - 8.0) + 4.0;
+            let bar_w = 3.0 + density * 14.0;
+            let alpha = (28.0 + density * 64.0).round().clamp(24.0, 96.0) as u8;
             rail = rail.child(
-                el().key(format!("scrub-min-{ti}"))
-                    .size(3.0, 3.0)
-                    .radius(1.5)
-                    .absolute(SCRUBBER_W - 10.0, top + 6.0)
-                    .fill(theme::border_strong()),
+                el().key(format!("scrub-bin-{bi}"))
+                    .w(bar_w)
+                    .h(2.0)
+                    .radius(1.0)
+                    .absolute(SCRUBBER_W - 6.0 - bar_w, by)
+                    .fill(Color::srgba_u8(220, 224, 232, alpha)),
             );
         }
     }
 
-    // Hover hairline indicator across rail edge.
+    // Adaptive non-overlapping major year/month/week labels.
+    for (ti, tick) in ticks.iter().enumerate() {
+        let top = (tick.frac * (rail_h - 18.0)).clamp(2.0, (rail_h - 18.0).max(2.0));
+        if let Some(ref lbl) = tick.label {
+            rail = rail.child(
+                row()
+                    .key(format!("scrub-maj-{ti}"))
+                    .w(SCRUBBER_W - 22.0)
+                    .absolute(0.0, top)
+                    .justify_end()
+                    .items_center()
+                    .child(
+                        text(lbl.clone())
+                            .font(theme::caption_style())
+                            .color(theme::text_muted())
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    // Crisp hover/drag pointer marker aligned directly with tooltip pill.
     if let Some(hfrac) = s.scrubber_hover_frac {
-        let hy = (hfrac * (rail_h - 2.0)).clamp(0.0, (rail_h - 2.0).max(0.0));
+        let hy = (hfrac * (rail_h - 3.5)).clamp(0.0, (rail_h - 3.5).max(0.0));
         rail = rail.child(
             el().key("scrubber-hover-mark")
-                .w(12.0)
-                .h(2.0)
-                .radius(1.0)
-                .absolute(SCRUBBER_W - 14.0, hy)
-                .fill(theme::text_primary()),
+                .w(16.0)
+                .h(3.5)
+                .radius(1.75)
+                .absolute(SCRUBBER_W - 22.0, hy)
+                .fill(theme::accent_bright()),
         );
     }
 
-    // Accent current scroll position thumb.
+    // Current scroll position marker when not actively hovering/dragging.
     rail.child(
         el().key("scrubber-thumb")
-            .w(3.0)
-            .h(thumb_h)
+            .w(12.0)
+            .h(3.0)
             .radius(1.5)
-            .absolute(SCRUBBER_W - 6.5, thumb_y)
-            .fill(theme::accent_bright()),
+            .absolute(SCRUBBER_W - 18.0, thumb_y)
+            .fill(theme::accent()),
     )
 }
 
@@ -1312,13 +1373,13 @@ pub fn toolbar_icon_btn(
             .border(
                 1.0,
                 if active {
-                    theme::accent()
+                    theme::border_strong()
                 } else {
                     theme::border_subtle()
                 },
             ),
         if active {
-            theme::bg_active()
+            theme::bg_active_hover()
         } else {
             theme::bg_hover()
         },
@@ -1352,13 +1413,13 @@ fn toolbar_icon_keycap_btn(
             .border(
                 1.0,
                 if active {
-                    theme::accent()
+                    theme::border_strong()
                 } else {
                     theme::border_subtle()
                 },
             ),
         if active {
-            theme::bg_active()
+            theme::bg_active_hover()
         } else {
             theme::bg_hover()
         },
@@ -1396,20 +1457,20 @@ fn filter_pill(
             .py(3.5)
             .radius(12.0)
             .fill(if active {
-                theme::accent_soft()
+                theme::bg_active()
             } else {
                 theme::bg_elevated()
             })
             .border(
                 1.0,
                 if active {
-                    theme::accent()
+                    theme::border_strong()
                 } else {
                     theme::border_subtle()
                 },
             ),
         if active {
-            theme::accent_soft()
+            theme::bg_active_hover()
         } else {
             theme::bg_hover()
         },

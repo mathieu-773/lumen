@@ -343,6 +343,23 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// Batch-delete missing media rows inside a single SQLite transaction.
+    pub fn delete_items_batch(&mut self, keys: &[MediaKey]) -> Result<usize, StoreError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM media_items WHERE media_key = ?1")?;
+            for key in keys {
+                deleted += stmt.execute(params![key.as_str()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     /// Apply a single culling mutation and return the previous value (for Undo).
     pub fn set_culling_field(
         &self,

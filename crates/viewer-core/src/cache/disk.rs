@@ -1,4 +1,4 @@
-//! Content-addressed disk LRU thumbnail cache (`$XDG_CACHE_HOME/lumen/thumbs/v3/<prefix>/<key>.webp`).
+//! Content-addressed disk LRU thumbnail cache (`$XDG_CACHE_HOME/lumen/thumbs/v4/<prefix>/<key>.webp`).
 
 use std::fs;
 use std::io;
@@ -10,7 +10,7 @@ use walkdir::WalkDir;
 
 use crate::model::MediaKey;
 
-pub const THUMB_CACHE_VERSION: &str = "v3";
+pub const THUMB_CACHE_VERSION: &str = "v4";
 
 pub struct DiskThumbCache {
     root_dir: PathBuf,
@@ -122,6 +122,12 @@ impl DiskThumbCache {
         removed
     }
 
+    /// Delete a single cached thumbnail (e.g., when the source file was deleted from disk).
+    pub fn remove(&self, key: &MediaKey) -> bool {
+        let path = self.path_for(key);
+        fs::remove_file(path).is_ok()
+    }
+
     /// Delete every cached thumbnail file.
     pub fn clear_all(&self) -> io::Result<()> {
         if self.root_dir.exists() {
@@ -138,8 +144,8 @@ fn touch_mtime(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove legacy unversioned v1 `<2-hex>/` and v2 (400 px) cache directories while leaving `v3/`
-/// and unrelated directories untouched.
+/// Remove legacy unversioned v1 `<2-hex>/`, v2 (400 px), and v3 (600 px / low-res embedded) cache
+/// directories while leaving `v4/` and unrelated directories untouched.
 fn cleanup_legacy_cache_dirs(base_dir: &Path) {
     let Ok(entries) = fs::read_dir(base_dir) else {
         return;
@@ -156,7 +162,7 @@ fn cleanup_legacy_cache_dirs(base_dir: &Path) {
             continue;
         };
         let is_v1_hex = name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
-        if is_v1_hex || name == "v2" {
+        if is_v1_hex || name == "v2" || name == "v3" {
             let _ = fs::remove_dir_all(&path);
         }
     }

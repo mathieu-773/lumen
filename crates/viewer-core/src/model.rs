@@ -240,6 +240,10 @@ impl MediaItem {
             Some(format!("{mins}:{secs:02}"))
         }
     }
+
+    pub fn camera_display_name(&self) -> Option<String> {
+        format_camera_name(self.camera_make.as_deref(), self.camera_model.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -629,6 +633,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub autoplay_videos: bool,
     #[serde(default)]
+    pub labs_split_days_by_location: bool,
+    #[serde(default)]
     pub keybindings: BTreeMap<KeyAction, KeyBinding>,
 }
 
@@ -665,8 +671,8 @@ impl Default for AppSettings {
             default_grid_layout: GridLayoutMode::Uniform,
             default_sort_order: SortOrder::Ascending,
             remember_maximized: true,
-            // Display-res viewer frames (~19 MB each) fit ~40 full-screen images in 768 MB.
-            ram_cache_budget_mb: 768,
+            // Display-res viewer frames (~19 MB each) fit ~26 full-screen images in 512 MB.
+            ram_cache_budget_mb: 512,
             disk_thumb_cap_mb: 2048, // 2.0 GB
             worker_threads: default_workers,
             home_timezone: None,
@@ -675,6 +681,7 @@ impl Default for AppSettings {
             log_level: "info".to_string(),
             muted: false,
             autoplay_videos: true,
+            labs_split_days_by_location: false,
             keybindings: BTreeMap::new(),
         }
     }
@@ -831,5 +838,140 @@ pub fn format_file_size(bytes: u64) -> String {
         format!("{:.0} KB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// Normalize camera EXIF make/model into a concise, human-friendly display string.
+/// Example: `("NIKON CORPORATION", "NIKON D5300")` -> `"Nikon D5300"`.
+pub fn format_camera_name(make: Option<&str>, model: Option<&str>) -> Option<String> {
+    fn clean_opt(s: Option<&str>) -> Option<String> {
+        let trimmed = s.map(str::trim).filter(|t| !t.is_empty())?;
+        Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    fn normalize_brand_word(word: &str) -> String {
+        let upper = word.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "DJI" | "LG" | "OM" | "HP" | "HTC" | "JVC" | "OPPO" | "VIVO" | "EOS"
+        ) {
+            return upper;
+        }
+        if word.len() > 2 && word.chars().all(|c| !c.is_ascii_lowercase()) && word.chars().any(|c| c.is_ascii_uppercase()) {
+            let mut chars = word.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase()).unwrap_or_default();
+            let rest: String = chars.map(|c| c.to_ascii_lowercase()).collect();
+            format!("{first}{rest}")
+        } else {
+            word.to_string()
+        }
+    }
+
+    fn strip_corporate_suffixes(make: &str) -> String {
+        let mut tokens: Vec<&str> = make.split_whitespace().collect();
+        while let Some(&last) = tokens.last() {
+            let norm = last
+                .trim_matches(|c: char| matches!(c, ',' | '.' | ';'))
+                .to_ascii_uppercase();
+            if matches!(
+                norm.as_str(),
+                "CORPORATION"
+                    | "CORP"
+                    | "INC"
+                    | "CO"
+                    | "LTD"
+                    | "LIMITED"
+                    | "LLC"
+                    | "GMBH"
+                    | "AG"
+                    | "IMAGING"
+                    | "CAMERA"
+                    | "CAMERAS"
+                    | "OPTICAL"
+                    | "INDUSTRIES"
+                    | "ELECTRONICS"
+                    | "COMMUNICATIONS"
+                    | "TECHNOLOGY"
+                    | "TECHNOLOGIES"
+                    | "DIGITAL"
+                    | "SYSTEMS"
+            ) {
+                tokens.pop();
+            } else {
+                break;
+            }
+        }
+        tokens
+            .into_iter()
+            .map(normalize_brand_word)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    let make_clean = clean_opt(make).map(|m| strip_corporate_suffixes(&m)).filter(|s| !s.is_empty());
+    let model_raw = clean_opt(model);
+
+    match (make_clean, model_raw) {
+        (Some(mk), Some(md)) => {
+            let mk_low = mk.to_ascii_lowercase();
+            let md_low = md.to_ascii_lowercase();
+            if md_low.starts_with(&mk_low) {
+                // Replace ALL-CAPS repeated leading brand (e.g., "NIKON D5300" -> "Nikon D5300").
+                let rest = md[mk.len()..].trim_start();
+                if rest.is_empty() {
+                    Some(mk)
+                } else {
+                    Some(format!("{mk} {rest}"))
+                }
+            } else {
+                // Avoid redundant "Apple iPhone" -> fine; handle "Xiaomi Xiaomi 15" via starts_with above.
+                let first_md_word = md.split_whitespace().next().unwrap_or("");
+                if first_md_word.eq_ignore_ascii_case(&mk) {
+                    let rest = md[first_md_word.len()..].trim_start();
+                    if rest.is_empty() {
+                        Some(mk)
+                    } else {
+                        Some(format!("{mk} {rest}"))
+                    }
+                } else {
+                    Some(format!("{mk} {md}"))
+                }
+            }
+        }
+        (None, Some(md)) => {
+            let mut parts = md.split_whitespace();
+            let first = parts.next().unwrap_or("");
+            let first_upper = first.to_ascii_uppercase();
+            if matches!(
+                first_upper.as_str(),
+                "NIKON"
+                    | "CANON"
+                    | "SONY"
+                    | "FUJIFILM"
+                    | "PANASONIC"
+                    | "OLYMPUS"
+                    | "PENTAX"
+                    | "LEICA"
+                    | "HASSELBLAD"
+                    | "SIGMA"
+                    | "RICOH"
+                    | "XIAOMI"
+                    | "SAMSUNG"
+                    | "APPLE"
+                    | "GOOGLE"
+            ) {
+                let norm = normalize_brand_word(first);
+                let rest: Vec<&str> = parts.collect();
+                if rest.is_empty() {
+                    Some(norm)
+                } else {
+                    Some(format!("{norm} {}", rest.join(" ")))
+                }
+            } else {
+                Some(md)
+            }
+        }
+        (Some(mk), None) => Some(mk),
+        (None, None) => None,
     }
 }

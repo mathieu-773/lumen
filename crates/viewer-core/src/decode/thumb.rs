@@ -1,8 +1,8 @@
 //! Two-stage thumbnail generator:
-//! 1. Disk cache hit (`$XDG_CACHE_HOME/lumen/thumbs/<prefix>/<media_key>.webp`).
-//! 2. Embedded EXIF/HEIF thumbnail (or first keyframe for video) if short edge >= 240 px.
-//! 3. Otherwise downscaled decode (`max_edge = 400` BEFORE ICC transform) via SIMD `fast_image_resize`.
-//! 4. Encode WebP quality 80 and persist atomically.
+//! 1. Disk cache hit (`$XDG_CACHE_HOME/lumen/thumbs/v4/<prefix>/<media_key>.webp`).
+//! 2. Embedded EXIF/HEIF thumbnail (or first keyframe for video) only if long >= 520 AND short >= 360 px.
+//! 3. Otherwise downscaled decode (`max_edge = 640` BEFORE ICC transform) via SIMD `fast_image_resize`.
+//! 4. Encode WebP quality 82 and persist atomically.
 
 use std::path::Path;
 
@@ -14,9 +14,10 @@ use crate::decode::{decode_embedded_thumbnail, decode_image_scaled};
 use crate::model::{DecodedImage, MediaKey, MediaType};
 use crate::video::extract_first_keyframe_scaled;
 
-pub const THUMB_LONG_EDGE: u32 = 600;
-pub const EMBEDDED_THUMB_MIN_SHORT_EDGE: u32 = 240;
-pub const THUMB_WEBP_QUALITY: f32 = 80.0;
+pub const THUMB_LONG_EDGE: u32 = 640;
+pub const EMBEDDED_THUMB_MIN_LONG_EDGE: u32 = 520;
+pub const EMBEDDED_THUMB_MIN_SHORT_EDGE: u32 = 360;
+pub const THUMB_WEBP_QUALITY: f32 = 82.0;
 
 /// Load a thumbnail from the disk cache, or generate, encode WebP, cache, and return it.
 pub fn get_or_generate_thumbnail(
@@ -35,7 +36,10 @@ pub fn get_or_generate_thumbnail(
         MediaType::Image => {
             let embedded = decode_embedded_thumbnail(file_path).ok().flatten();
             match embedded {
-                Some(img) if img.width.min(img.height) >= EMBEDDED_THUMB_MIN_SHORT_EDGE => {
+                Some(img)
+                    if img.width.max(img.height) >= EMBEDDED_THUMB_MIN_LONG_EDGE
+                        && img.width.min(img.height) >= EMBEDDED_THUMB_MIN_SHORT_EDGE =>
+                {
                     resize_to_long_edge_owned(img, THUMB_LONG_EDGE)
                 }
                 _ => decode_image_scaled(file_path, Some(THUMB_LONG_EDGE), None, 0)

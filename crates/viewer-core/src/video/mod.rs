@@ -8,8 +8,8 @@
 pub mod audio;
 pub mod placebo;
 
-use std::cell::RefCell;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next as ffmpeg;
@@ -739,38 +739,46 @@ pub fn extract_first_keyframe(path: &Path) -> Result<DecodedImage, VideoError> {
     extract_first_keyframe_scaled(path, VIDEO_PLAYBACK_MAX_EDGE)
 }
 
+fn shared_tonemapper() -> &'static Mutex<(bool, Option<PlToneMapper>)> {
+    static SHARED_TM: OnceLock<Mutex<(bool, Option<PlToneMapper>)>> = OnceLock::new();
+    SHARED_TM.get_or_init(|| Mutex::new((false, None)))
+}
+
+/// Drop the cached process-wide `libplacebo` Vulkan tone-mapper so GPU/GTT memory is returned
+/// when idle or on memory-trim requests. It is recreated lazily if another HDR thumbnail is needed.
+pub fn release_cached_tonemapper() {
+    if let Ok(mut guard) = shared_tonemapper().lock() {
+        guard.1 = None;
+        guard.0 = false;
+    }
+}
+
 /// Extract the first keyframe of a video scaled down directly to `max_edge`,
-/// reusing a thread-local `PlToneMapper` so Vulkan isn't re-initialized per thumbnail!
+/// reusing a single process-wide `PlToneMapper` across decode workers to avoid
+/// per-thread Vulkan contexts and duplicate GTT allocations.
 pub fn extract_first_keyframe_scaled(
     path: &Path,
     max_edge: u32,
 ) -> Result<DecodedImage, VideoError> {
-    thread_local! {
-        static TL_TM: RefCell<Option<PlToneMapper>> = const { RefCell::new(None) };
-        static TL_TM_INIT: RefCell<bool> = const { RefCell::new(false) };
-    }
     let mut dec = VideoDecoder::open_internal(path, max_edge, None, |need_tm| {
         if !need_tm {
             return None;
         }
-        TL_TM_INIT.with(|init| {
-            TL_TM.with(|cell| {
-                if !*init.borrow() {
-                    *init.borrow_mut() = true;
-                    *cell.borrow_mut() = PlToneMapper::try_new();
-                }
-                cell.borrow_mut().take()
-            })
-        })
+        let mut guard = shared_tonemapper().lock().ok()?;
+        if !guard.0 {
+            guard.0 = true;
+            guard.1 = PlToneMapper::try_new();
+        }
+        guard.1.take()
     })?;
     let res = dec
         .next_frame()?
         .map(|f| f.image)
         .ok_or_else(|| VideoError::NoFrame(path.display().to_string()));
     if let Some(tm) = dec.tonemapper.take() {
-        TL_TM.with(|cell| {
-            *cell.borrow_mut() = Some(tm);
-        });
+        if let Ok(mut guard) = shared_tonemapper().lock() {
+            guard.1 = Some(tm);
+        }
     }
     res
 }

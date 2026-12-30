@@ -29,6 +29,10 @@ pub fn bg_active() -> Color {
     Color::srgb(0x3C3C41)
 }
 #[inline]
+pub fn bg_active_hover() -> Color {
+    Color::srgb(0x46464C)
+}
+#[inline]
 pub fn bg_scrim() -> Color {
     Color::srgba_u8(10, 10, 12, 196)
 }
@@ -128,38 +132,47 @@ pub fn warn_amber() -> Color {
     Color::srgb(0xF5A524)
 }
 
+// 4-token fixed typography scale reused consistently across the entire UI.
+pub const FONT_TITLE_PX: f32 = 15.0;
+pub const FONT_BODY_PX: f32 = 13.0;
+pub const FONT_SMALL_PX: f32 = 11.5;
+pub const FONT_CAPTION_PX: f32 = 10.5;
+
 pub const fn title_style() -> TextStyle {
-    TextStyle::new(15.0, 600.0)
-}
-pub const fn folder_title_style() -> TextStyle {
-    TextStyle::new(13.5, 600.0)
-}
-pub const fn folder_path_style() -> TextStyle {
-    TextStyle::new(10.5, 400.0)
-}
-pub const fn section_style() -> TextStyle {
-    TextStyle::new(14.0, 600.0)
+    TextStyle::new(FONT_TITLE_PX, 600.0)
 }
 pub const fn body_style() -> TextStyle {
-    TextStyle::new(13.0, 400.0)
+    TextStyle::new(FONT_BODY_PX, 400.0)
 }
 pub const fn body_medium_style() -> TextStyle {
-    TextStyle::new(13.0, 500.0)
+    TextStyle::new(FONT_BODY_PX, 500.0)
 }
 pub const fn small_style() -> TextStyle {
-    TextStyle::new(11.5, 500.0)
+    TextStyle::new(FONT_SMALL_PX, 500.0)
+}
+pub const fn caption_style() -> TextStyle {
+    TextStyle::new(FONT_CAPTION_PX, 600.0)
 }
 pub const fn micro_style() -> TextStyle {
-    TextStyle::new(10.5, 600.0)
+    caption_style()
 }
 pub const fn mono_keycap_style() -> TextStyle {
-    TextStyle::new(10.5, 600.0).family(Family::SystemMono)
+    TextStyle::new(FONT_CAPTION_PX, 600.0).family(Family::SystemMono)
 }
 pub const fn mono_inline_style() -> TextStyle {
-    TextStyle::new(10.0, 600.0).family(Family::SystemMono)
+    mono_keycap_style()
+}
+pub const fn folder_title_style() -> TextStyle {
+    title_style()
+}
+pub const fn folder_path_style() -> TextStyle {
+    small_style()
+}
+pub const fn section_style() -> TextStyle {
+    title_style()
 }
 pub const fn time_primary_style() -> TextStyle {
-    TextStyle::new(14.5, 600.0)
+    title_style()
 }
 
 /// Apply functional, non-bouncy micro-feedback (110–120 ms ease-out hover/press + reduced motion).
@@ -275,4 +288,60 @@ pub fn format_thousands(n: usize) -> String {
         out.push(b as char);
     }
     out
+}
+
+/// Case-insensitive subsequence fuzzy scorer with exact, prefix, word-boundary, and
+/// consecutive-match bonuses. Returns `None` when the query characters do not appear in order.
+pub fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let h = haystack.to_ascii_lowercase();
+    if h == q {
+        return Some(1000);
+    }
+    if h.starts_with(&q) {
+        return Some(600 - (h.len() - q.len()).min(200) as i32);
+    }
+    if let Some(pos) = h.find(&q) {
+        let prev = h[..pos].chars().next_back();
+        let boundary = matches!(prev, None | Some(' ' | '/' | '-' | '_' | '·' | ':' | '+'));
+        let bonus = if boundary { 120 } else { 0 };
+        return Some(320 + bonus - (pos as i32).min(120) - (h.len() as i32).min(80));
+    }
+
+    let h_chars: Vec<char> = h.chars().collect();
+    let mut h_idx = 0usize;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+
+    for qc in q.chars() {
+        if qc.is_whitespace() {
+            continue;
+        }
+        let mut found = None;
+        while h_idx < h_chars.len() {
+            if h_chars[h_idx] == qc {
+                found = Some(h_idx);
+                h_idx += 1;
+                break;
+            }
+            h_idx += 1;
+        }
+        let pos = found?;
+        score += 12;
+        if pos == 0 {
+            score += 24;
+        } else if matches!(h_chars[pos - 1], ' ' | '/' | '-' | '_' | ':' | '·' | '+') {
+            score += 20;
+        }
+        if prev_match == Some(pos.wrapping_sub(1)) {
+            score += 18;
+        } else if let Some(pm) = prev_match {
+            score -= ((pos - pm - 1) as i32).min(12);
+        }
+        prev_match = Some(pos);
+    }
+    Some(score)
 }

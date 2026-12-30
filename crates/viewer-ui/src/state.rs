@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{Pixels, TextEdit, Tx, Waker};
+use rune::{Pixels, Player, PlayerState, TextEdit, Tx, Waker};
 use viewer_core::cache::ram::NavDirection;
 use viewer_core::engine::{CoreCommand, CoreEngine, CoreEvent};
 use viewer_core::logging::global_log_handle;
@@ -22,11 +22,12 @@ use viewer_core::store::undo::UndoStack;
 
 use crate::scenes::build_demo_dataset;
 
-const THUMB_LRU_CAP: usize = 320;
+const THUMB_LRU_CAP: usize = 180;
 const FULL_PIXELS_LRU_CAP: usize = 6;
 pub const JUSTIFIED_TARGET_H: f32 = 210.0;
 pub const JUSTIFIED_GAP: f32 = 4.0;
 pub const SECTION_HDR_H: f32 = 36.0;
+pub const SCRUBBER_BINS: usize = 72;
 
 #[derive(Debug, Clone)]
 pub enum JustifiedRow {
@@ -55,7 +56,16 @@ impl JustifiedRow {
 pub struct ScrubberTick {
     pub frac: f32,
     pub label: Option<String>,
-    pub is_major: bool,
+}
+
+/// Precomputed O(1)/O(log S) scrollbar geometry and density histogram so hover/drag never stalls.
+#[derive(Debug, Clone, Default)]
+pub struct ScrubberCache {
+    pub bins: Vec<f32>,
+    pub major_ticks: Vec<ScrubberTick>,
+    pub section_ys: Vec<f32>,
+    pub span_days: i64,
+    pub total_h: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +97,7 @@ pub enum Modal {
     Export,
     DateFilter,
     QuickPreview,
+    CommandPalette,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -143,7 +154,96 @@ impl PillarboxFocusRegion {
 pub struct TimelineSectionData {
     pub key: String,
     pub label: String,
+    /// Concise multi-location summary for Day headers (up to 3 distinct cities).
+    pub locations_summary: Option<String>,
+    /// `true` for experimental Labs city-change sub-dividers within a day.
+    pub is_location_subdivider: bool,
     pub indices: Vec<usize>,
+}
+
+/// Compute the `[x, y, w, h]` rectangle of a `SurfaceFit::Fit` media item inside `(canvas_w, canvas_h)`.
+pub fn fitted_image_rect(canvas_w: f32, canvas_h: f32, aspect_ratio: f32) -> [f32; 4] {
+    if !canvas_w.is_finite() || !canvas_h.is_finite() || canvas_w <= 0.0 || canvas_h <= 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let ar = if aspect_ratio.is_finite() && aspect_ratio > 0.05 {
+        aspect_ratio
+    } else {
+        4.0 / 3.0
+    };
+    let canvas_ar = canvas_w / canvas_h;
+    let (img_w, img_h) = if ar >= canvas_ar {
+        (canvas_w, canvas_w / ar)
+    } else {
+        (canvas_h * ar, canvas_h)
+    };
+    let x = (canvas_w - img_w) * 0.5;
+    let y = (canvas_h - img_h) * 0.5;
+    [x, y, img_w, img_h]
+}
+
+/// Format up to 3 unique day locations concisely, collapsing a shared trailing country suffix.
+pub fn format_day_locations(locs: &[String]) -> Option<String> {
+    let mut unique: Vec<String> = Vec::new();
+    for raw in locs {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !unique.iter().any(|u| u.eq_ignore_ascii_case(trimmed)) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    if unique.len() == 1 {
+        return Some(unique.into_iter().next().unwrap());
+    }
+    let extra = unique.len().saturating_sub(3);
+    let shown = &unique[..unique.len().min(3)];
+
+    let split_all: Option<Vec<(&str, &str)>> = shown
+        .iter()
+        .map(|s| s.rsplit_once(", "))
+        .collect();
+    let mut formatted = if let Some(pairs) = split_all {
+        let country = pairs[0].1;
+        if pairs.iter().all(|(_, c)| c.eq_ignore_ascii_case(country)) {
+            let cities: Vec<&str> = pairs.iter().map(|(city, _)| *city).collect();
+            format!("{}, {country}", cities.join(", "))
+        } else {
+            shown.join(" · ")
+        }
+    } else {
+        shown.join(" · ")
+    };
+
+    if extra > 0 {
+        formatted.push_str(&format!(" (+{extra})"));
+    }
+    Some(formatted)
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_R_KM: f64 = 6371.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * EARTH_R_KM * a.clamp(0.0, 1.0).sqrt().asin()
+}
+
+fn is_city_level_change(
+    prev_label: &str,
+    prev_gps: Option<(f64, f64)>,
+    next_label: &str,
+    next_gps: Option<(f64, f64)>,
+) -> bool {
+    if prev_label.eq_ignore_ascii_case(next_label) {
+        return false;
+    }
+    match (prev_gps, next_gps) {
+        (Some((la1, lo1)), Some((la2, lo2))) => haversine_km(la1, lo1, la2, lo2) >= 10.0,
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +254,10 @@ pub struct ZoomPanState {
     pub loupe_active: bool,
     pub cursor_x: f32,
     pub cursor_y: f32,
+    pub pointer_x: f32,
+    pub pointer_y: f32,
+    pub pointer_in_canvas: bool,
+    pub device_scale: f32,
     pub canvas_w: f32,
     pub canvas_h: f32,
 }
@@ -167,6 +271,10 @@ impl Default for ZoomPanState {
             loupe_active: false,
             cursor_x: 0.5,
             cursor_y: 0.5,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            pointer_in_canvas: false,
+            device_scale: 1.0,
             canvas_w: 960.0,
             canvas_h: 720.0,
         }
@@ -181,24 +289,65 @@ impl ZoomPanState {
         self.loupe_active = false;
     }
 
-    pub fn effective_scale(&self) -> f32 {
+    pub fn loupe_scale_for(&self, item: Option<&MediaItem>) -> f32 {
+        if let Some(it) = item {
+            if let Some((nat_w, _)) = it.effective_dimensions() {
+                let [_, _, fit_w, _] =
+                    fitted_image_rect(self.canvas_w, self.canvas_h, it.aspect_ratio());
+                if fit_w > 1.0 {
+                    let phys_fit_w = fit_w * self.device_scale.max(1.0);
+                    return (nat_w as f32 / phys_fit_w).clamp(2.0, 4.0);
+                }
+            }
+        }
+        2.5
+    }
+
+    pub fn effective_scale_for(&self, item: Option<&MediaItem>) -> f32 {
         if self.loupe_active {
-            // 1:1 focus loupe zoom multiplier (capped visually to keep pixels crisp and pan-able)
-            2.5
+            self.loupe_scale_for(item)
         } else {
             self.scale.clamp(1.0, 8.0)
         }
     }
 
-    pub fn effective_pan(&self) -> (f32, f32) {
+    #[allow(dead_code)]
+    pub fn effective_scale(&self) -> f32 {
+        self.effective_scale_for(None)
+    }
+
+    pub fn effective_loupe_target(&self, aspect_ratio: f32) -> (f32, f32) {
+        let cx = self.canvas_w * 0.5;
+        let cy = self.canvas_h * 0.5;
+        if !self.pointer_in_canvas || self.canvas_w <= 1.0 || self.canvas_h <= 1.0 {
+            return (cx, cy);
+        }
+        let [ix, iy, iw, ih] = fitted_image_rect(self.canvas_w, self.canvas_h, aspect_ratio);
+        if self.pointer_x >= ix
+            && self.pointer_x <= ix + iw
+            && self.pointer_y >= iy
+            && self.pointer_y <= iy + ih
+        {
+            (self.pointer_x, self.pointer_y)
+        } else {
+            (cx, cy)
+        }
+    }
+
+    pub fn effective_pan_for(&self, aspect_ratio: f32, scale: f32) -> (f32, f32) {
         if self.loupe_active {
-            let s = self.effective_scale();
-            let ox = (0.5 - self.cursor_x.clamp(0.0, 1.0)) * self.canvas_w * (s - 1.0);
-            let oy = (0.5 - self.cursor_y.clamp(0.0, 1.0)) * self.canvas_h * (s - 1.0);
+            let (tx, ty) = self.effective_loupe_target(aspect_ratio);
+            let ox = (self.canvas_w * 0.5 - tx) * (scale - 1.0);
+            let oy = (self.canvas_h * 0.5 - ty) * (scale - 1.0);
             (ox, oy)
         } else {
             (self.pan_x, self.pan_y)
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn effective_pan(&self) -> (f32, f32) {
+        self.effective_pan_for(4.0 / 3.0, self.effective_scale())
     }
 
     pub fn clamp_pan(&mut self) {
@@ -337,6 +486,7 @@ pub struct AppState {
     pub include_subfolders: bool,
     pub sort_order: SortOrder,
     pub scanning: bool,
+    pub rescanning_in_place: bool,
     pub all_items: Vec<MediaItem>,
     pub key_to_all_idx: HashMap<MediaKey, usize>,
     pub visible_indices: Vec<usize>,
@@ -351,10 +501,15 @@ pub struct AppState {
     pub date_filter_ui: DateFilterUi,
 
     // View & navigation
+    pub waker: Option<Waker>,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
     pub view_mode: ViewMode,
     pub modal: Modal,
     pub recording_shortcut: Option<KeyAction>,
     pub shortcuts_search: TextEdit,
+    pub palette_search: TextEdit,
+    pub palette_selected: usize,
     pub active_index: usize,
     pub nav_direction: NavDirection,
     pub gallery_cols: usize,
@@ -365,10 +520,12 @@ pub struct AppState {
     pub pending_filmstrip_center: bool,
     pub pending_filmstrip_instant: bool,
     pub last_thumb_req_sig: Option<(u64, usize)>,
+    pub last_filmstrip_thumb_sig: Option<(u64, usize)>,
     pub last_thumb_scroll_y: f32,
     pub scrubber_hover_frac: Option<f32>,
     pub scrubber_dragging: bool,
     pub scrubber_rail_h: f32,
+    pub scrubber_cache: ScrubberCache,
     pub gallery_focus: GalleryFocusRegion,
     pub pillarbox_focus: PillarboxFocusRegion,
     pub keyboard_focus_until: Option<f64>,
@@ -386,6 +543,13 @@ pub struct AppState {
     // Zoom/pan/loupe & Video UI
     pub zoom: ZoomPanState,
     pub video: VideoUiState,
+    pub video_player: Option<(MediaKey, Player)>,
+    pub video_scrub_target: Option<f64>,
+    pub video_scrub_track_w: f32,
+    pub video_last_time: f64,
+    pub video_last_playing: bool,
+    pub video_last_seeking: bool,
+    pub video_last_failed: Option<String>,
 
     // Undo / redo (mirrored locally when running without engine in tests/scenes)
     pub local_undo: UndoStack,
@@ -430,7 +594,9 @@ impl AppState {
         };
         let include_subfolders = settings.default_include_subfolders;
         let current_folder = initial_folder.or_else(|| window_state.last_folder.clone());
-        let initial_cols = ((window_state.width - 92.0) / 224.0).floor().max(1.0) as usize;
+        let viewport_w = window_state.width.max(800.0);
+        let viewport_h = window_state.height.max(600.0);
+        let initial_cols = ((viewport_w - 92.0) / 224.0).floor().max(1.0) as usize;
 
         Self {
             paths,
@@ -442,6 +608,7 @@ impl AppState {
             include_subfolders,
             sort_order,
             scanning: false,
+            rescanning_in_place: false,
             all_items: Vec::new(),
             key_to_all_idx: HashMap::new(),
             visible_indices: Vec::new(),
@@ -454,24 +621,31 @@ impl AppState {
             justified_version: 0,
             last_dated_grouping,
             date_filter_ui: DateFilterUi::default(),
+            waker: None,
+            viewport_w,
+            viewport_h,
             view_mode: ViewMode::Gallery,
             modal: Modal::None,
             recording_shortcut: None,
             shortcuts_search: TextEdit::new(""),
+            palette_search: TextEdit::new(""),
+            palette_selected: 0,
             active_index: 0,
             nav_direction: NavDirection::Forward,
             gallery_cols: initial_cols,
             gallery_scroll_y: 0.0,
-            gallery_viewport_h: 760.0,
-            gallery_grid_w: (1440.0 - 92.0),
+            gallery_viewport_h: (viewport_h - 140.0).max(400.0),
+            gallery_grid_w: (viewport_w - 92.0).max(320.0),
             pending_gallery_scroll: None,
             pending_filmstrip_center: false,
             pending_filmstrip_instant: false,
             last_thumb_req_sig: None,
+            last_filmstrip_thumb_sig: None,
             last_thumb_scroll_y: 0.0,
             scrubber_hover_frac: None,
             scrubber_dragging: false,
-            scrubber_rail_h: 640.0,
+            scrubber_rail_h: (viewport_h - 260.0).max(200.0),
+            scrubber_cache: ScrubberCache::default(),
             gallery_focus: GalleryFocusRegion::Grid,
             pillarbox_focus: PillarboxFocusRegion::Canvas,
             keyboard_focus_until: None,
@@ -483,6 +657,13 @@ impl AppState {
             temp_overlay_sidebars_for: None,
             zoom: ZoomPanState::default(),
             video: VideoUiState::default(),
+            video_player: None,
+            video_scrub_target: None,
+            video_scrub_track_w: 360.0,
+            video_last_time: 0.0,
+            video_last_playing: false,
+            video_last_seeking: false,
+            video_last_failed: None,
             local_undo: UndoStack::default(),
             can_undo: false,
             can_redo: false,
@@ -515,6 +696,7 @@ impl AppState {
         self.full_pixels.clear();
         self.full_lru.clear();
         self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.native_1to1_key = None;
         self.loading_full_key = None;
         self.loading_1to1 = false;
@@ -533,6 +715,7 @@ impl AppState {
 
     /// Start the real background `CoreEngine` on app launch (skipped for demo scenes).
     pub fn start_engine(&mut self, waker: Waker) {
+        self.waker = Some(waker.clone());
         if self.is_demo_mode || self.engine.is_some() {
             return;
         }
@@ -599,21 +782,41 @@ impl AppState {
             changed = true;
             match ev {
                 CoreEvent::FolderScanStarted { path } => {
+                    let same_folder_rescan =
+                        self.rescanning_in_place && self.current_folder.as_ref() == Some(&path);
                     self.current_folder = Some(path);
-                    self.all_items.clear();
-                    self.key_to_all_idx.clear();
-                    self.visible_indices.clear();
-                    self.sections.clear();
-                    self.active_index = 0;
-                    self.gallery_scroll_y = 0.0;
-                    self.last_thumb_req_sig = None;
-                    self.last_thumb_scroll_y = 0.0;
+                    if !same_folder_rescan {
+                        self.all_items.clear();
+                        self.key_to_all_idx.clear();
+                        self.visible_indices.clear();
+                        self.sections.clear();
+                        self.active_index = 0;
+                        self.gallery_scroll_y = 0.0;
+                        self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
+                        self.last_thumb_scroll_y = 0.0;
+                    }
                     self.scanning = true;
                 }
-                CoreEvent::FolderItemsCached { items, .. } => {
+                CoreEvent::FolderItemsCached { path, items } => {
+                    let same_folder_rescan =
+                        self.rescanning_in_place && self.current_folder.as_ref() == Some(&path);
+                    let prev_key = same_folder_rescan
+                        .then(|| self.current_item().map(|i| i.media_key.clone()))
+                        .flatten();
                     self.all_items = items;
                     self.sort_all_items();
                     self.rebuild_visible_and_sections();
+                    if let Some(k) = prev_key {
+                        if let Some(pos) = self.visible_indices.iter().position(|&idx| {
+                            self.all_items
+                                .get(idx)
+                                .map(|it| it.media_key == k)
+                                .unwrap_or(false)
+                        }) {
+                            self.active_index = pos;
+                        }
+                    }
                     need_thumbs = true;
                 }
                 CoreEvent::FolderItemsBatch { items, .. } => {
@@ -630,15 +833,25 @@ impl AppState {
                     }
                     need_rebuild = true;
                 }
+                CoreEvent::FolderItemsRemoved { keys, .. } => {
+                    self.evict_missing_keys(&keys);
+                    need_rebuild = true;
+                    need_thumbs = true;
+                }
                 CoreEvent::FolderScanComplete {
                     total_items,
                     duration_ms,
                     ..
                 } => {
+                    let was_rescan = self.rescanning_in_place;
                     self.scanning = false;
+                    self.rescanning_in_place = false;
                     self.sort_all_items();
                     need_rebuild = true;
                     need_thumbs = true;
+                    if was_rescan {
+                        self.show_toast(format!("Rescanned folder ({total_items} items)"), 2.0);
+                    }
                     tracing::info!(total_items, duration_ms, "folder scan complete");
                 }
                 CoreEvent::ThumbnailReady { key, image } => {
@@ -700,6 +913,23 @@ impl AppState {
                         self.loading_full_key = None;
                     }
                 }
+                CoreEvent::ItemMissing { key, path } => {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let existed = self.key_to_all_idx.contains_key(&key);
+                    self.evict_missing_keys(std::slice::from_ref(&key));
+                    if let Some(ref eng) = self.engine {
+                        eng.send(CoreCommand::RemoveMissingItem { key });
+                    }
+                    if existed {
+                        self.show_toast(format!("Removed missing file {name}"), 2.5);
+                        need_rebuild = true;
+                        need_thumbs = true;
+                    }
+                }
                 CoreEvent::FrameEvicted(key) => {
                     self.remove_full_pixels(&key);
                     if self.native_1to1_key.as_ref() == Some(&key) {
@@ -723,6 +953,7 @@ impl AppState {
                     self.thumb_pixels.clear();
                     self.thumb_lru.clear();
                     self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
                     need_thumbs = true;
                     self.show_toast(
                         format!(
@@ -773,6 +1004,32 @@ impl AppState {
         changed
     }
 
+    fn evict_missing_keys(&mut self, keys: &[MediaKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let drop_set: HashSet<&MediaKey> = keys.iter().collect();
+        self.all_items.retain(|it| !drop_set.contains(&it.media_key));
+        self.rebuild_key_index();
+        for k in keys {
+            self.thumb_pixels.remove(k);
+            self.thumb_lru.retain(|x| x != k);
+            self.remove_full_pixels(k);
+            self.selected_keys.remove(k);
+            if self.native_1to1_key.as_ref() == Some(k) {
+                self.native_1to1_key = None;
+            }
+            if self.loading_full_key.as_ref() == Some(k) {
+                self.loading_full_key = None;
+            }
+            if self.video_player.as_ref().map(|(vk, _)| vk) == Some(k) {
+                self.stop_video_player();
+            }
+        }
+        self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
+    }
+
     pub fn rebuild_key_index(&mut self) {
         self.key_to_all_idx.clear();
         self.key_to_all_idx.reserve(self.all_items.len());
@@ -797,6 +1054,7 @@ impl AppState {
             }
         });
         self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.rebuild_key_index();
     }
 
@@ -824,6 +1082,7 @@ impl AppState {
         }
         self.grouping = g;
         self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.rebuild_visible_and_sections();
         self.request_thumbnails_for_viewport();
     }
@@ -847,6 +1106,7 @@ impl AppState {
         }
         self.grid_layout = mode;
         self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.rebuild_justified_rows();
         self.request_thumbnails_for_viewport();
     }
@@ -893,16 +1153,57 @@ impl AppState {
     pub fn toggle_quick_preview(&mut self) {
         if self.modal == Modal::QuickPreview {
             self.modal = Modal::None;
+            self.stop_video_player();
             if let Some(ref eng) = self.engine {
                 eng.send(CoreCommand::VideoClose);
                 eng.send(CoreCommand::TrimMemory);
             }
-            self.video.playing = false;
-            self.video_pixels = None;
         } else if !self.visible_indices.is_empty() && matches!(self.view_mode, ViewMode::Gallery) {
             self.modal = Modal::QuickPreview;
             self.request_active_media();
         }
+    }
+
+    /// Compute Quick Preview card `(width, height)` fitted to the active media's true aspect ratio
+    /// inside the viewport so neither landscape nor portrait previews display empty bars.
+    pub fn quick_preview_card_size(&self, item: &MediaItem) -> (f32, f32) {
+        let max_w = (self.viewport_w - 140.0).clamp(360.0, 1280.0);
+        let max_h = (self.viewport_h - 120.0).clamp(280.0, 840.0);
+        // Header (42) + 2x 1px hairlines + Footer (36) = 80 px fixed chrome.
+        let chrome_h = 80.0f32;
+        let media_max_h = (max_h - chrome_h).max(160.0);
+
+        let mut ar = item.aspect_ratio();
+        if item.media_type == MediaType::Video {
+            if let Some((ref vk, ref player)) = self.video_player {
+                if vk == &item.media_key {
+                    if let Some((nw, nh)) = player.natural_size() {
+                        if nw > 0 && nh > 0 {
+                            let rot = (item.exif_summary.video_rotation_deg.unwrap_or(0)
+                                + item.rotation_deg)
+                                % 360;
+                            let (dw, dh) = if rot % 180 == 90 { (nh, nw) } else { (nw, nh) };
+                            ar = dw as f32 / dh as f32;
+                        }
+                    }
+                }
+            }
+        }
+        let ar = if ar.is_finite() && ar > 0.1 {
+            ar.clamp(0.25, 4.0)
+        } else {
+            4.0 / 3.0
+        };
+
+        let mut media_w = max_w;
+        let mut media_h = media_w / ar;
+        if media_h > media_max_h {
+            media_h = media_max_h;
+            media_w = media_h * ar;
+        }
+        let card_w = media_w.max(320.0_f32.min(max_w));
+        let card_h = media_h + chrome_h;
+        (card_w.round(), card_h.round())
     }
 
     /// Pack visible items (respecting current grouping) into Google-Photos/Immich-style
@@ -991,6 +1292,7 @@ impl AppState {
         self.justified_rows = rows;
         self.justified_total_h = y;
         self.justified_version = self.justified_version.wrapping_add(1);
+        self.rebuild_scrubber_cache();
     }
 
     pub fn rebuild_visible_and_sections(&mut self) {
@@ -1028,28 +1330,129 @@ impl AppState {
             self.grouping
         };
 
-        let mut sections: Vec<TimelineSectionData> = Vec::new();
-        let mut section_map: HashMap<String, usize> = HashMap::new();
+        let mut raw_buckets: Vec<(String, String, Vec<usize>)> = Vec::new();
+        let mut bucket_map: HashMap<String, usize> = HashMap::new();
 
         for (vis_pos, &all_idx) in self.visible_indices.iter().enumerate() {
             let item = &self.all_items[all_idx];
             let (bucket_key, bucket_date) = timeline_bucket(item, section_grouping);
-            if let Some(&sec_idx) = section_map.get(&bucket_key) {
-                sections[sec_idx].indices.push(vis_pos);
+            if let Some(&b_idx) = bucket_map.get(&bucket_key) {
+                raw_buckets[b_idx].2.push(vis_pos);
             } else {
-                let loc = item.location_label.as_deref();
-                let label = match (section_grouping, loc) {
-                    (TimelineGrouping::Day, Some(city)) => format!("{bucket_date} — {city}"),
-                    _ => bucket_date,
-                };
-                section_map.insert(bucket_key.clone(), sections.len());
-                sections.push(TimelineSectionData {
-                    key: bucket_key,
-                    label,
-                    indices: vec![vis_pos],
-                });
+                bucket_map.insert(bucket_key.clone(), raw_buckets.len());
+                raw_buckets.push((bucket_key, bucket_date, vec![vis_pos]));
             }
         }
+
+        let mut sections: Vec<TimelineSectionData> = Vec::with_capacity(raw_buckets.len());
+        let split_days = self.settings.labs_split_days_by_location;
+
+        for (bucket_key, bucket_date, indices) in raw_buckets {
+            if section_grouping != TimelineGrouping::Day {
+                sections.push(TimelineSectionData {
+                    key: bucket_key,
+                    label: bucket_date,
+                    locations_summary: None,
+                    is_location_subdivider: false,
+                    indices,
+                });
+                continue;
+            }
+
+            // Collect distinct non-empty location labels across EVERY item in the day.
+            let mut distinct_locs: Vec<String> = Vec::new();
+            for &vis_pos in &indices {
+                let it = &self.all_items[self.visible_indices[vis_pos]];
+                if let Some(loc) = it.location_label.as_deref().map(str::trim) {
+                    if !loc.is_empty() && !distinct_locs.iter().any(|l| l.eq_ignore_ascii_case(loc)) {
+                        distinct_locs.push(loc.to_string());
+                    }
+                }
+            }
+            let day_summary = format_day_locations(&distinct_locs);
+
+            if split_days && distinct_locs.len() >= 2 {
+                let mut runs: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+                let mut active_loc: Option<String> = None;
+                let mut active_gps: Option<(f64, f64)> = None;
+
+                for &vis_pos in &indices {
+                    let it = &self.all_items[self.visible_indices[vis_pos]];
+                    let item_loc = it
+                        .location_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let item_gps = match (it.gps_lat, it.gps_lon) {
+                        (Some(lat), Some(lon)) => Some((lat, lon)),
+                        _ => None,
+                    };
+
+                    if let Some(loc) = item_loc {
+                        if let Some(ref prev) = active_loc {
+                            if is_city_level_change(prev, active_gps, loc, item_gps) {
+                                runs.push((Some(loc.to_string()), vec![vis_pos]));
+                                active_loc = Some(loc.to_string());
+                                active_gps = item_gps;
+                                continue;
+                            }
+                        } else {
+                            // First located item adopts any leading GPS-less items in the first run.
+                            active_loc = Some(loc.to_string());
+                            active_gps = item_gps;
+                            if let Some(first_run) = runs.first_mut() {
+                                if first_run.0.is_none() {
+                                    first_run.0 = Some(loc.to_string());
+                                }
+                                first_run.1.push(vis_pos);
+                                continue;
+                            }
+                        }
+                        if item_gps.is_some() {
+                            active_gps = item_gps;
+                        }
+                    }
+
+                    if let Some(last_run) = runs.last_mut() {
+                        last_run.1.push(vis_pos);
+                    } else {
+                        runs.push((active_loc.clone(), vec![vis_pos]));
+                    }
+                }
+
+                if runs.len() >= 2 {
+                    for (ri, (run_loc, run_indices)) in runs.into_iter().enumerate() {
+                        if ri == 0 {
+                            sections.push(TimelineSectionData {
+                                key: format!("{bucket_key}#0"),
+                                label: bucket_date.clone(),
+                                locations_summary: day_summary.clone(),
+                                is_location_subdivider: false,
+                                indices: run_indices,
+                            });
+                        } else {
+                            sections.push(TimelineSectionData {
+                                key: format!("{bucket_key}#{ri}"),
+                                label: run_loc.unwrap_or_else(|| "Other location".to_string()),
+                                locations_summary: None,
+                                is_location_subdivider: true,
+                                indices: run_indices,
+                            });
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            sections.push(TimelineSectionData {
+                key: bucket_key,
+                label: bucket_date,
+                locations_summary: day_summary,
+                is_location_subdivider: false,
+                indices,
+            });
+        }
+
         self.sections = sections;
         self.rebuild_justified_rows();
     }
@@ -1174,58 +1577,6 @@ impl AppState {
         (self.gallery_total_height() - self.gallery_viewport_h).max(0.0)
     }
 
-    /// Compute exact scroll Y offset of section `sec_idx` matching gallery grid layout.
-    pub fn section_scroll_y(&self, sec_idx: usize) -> f32 {
-        if self.grid_layout == GridLayoutMode::Justified {
-            if self.grouping == TimelineGrouping::None {
-                let first = self
-                    .sections
-                    .get(sec_idx)
-                    .and_then(|s| s.indices.first())
-                    .copied()
-                    .unwrap_or(0);
-                for row in &self.justified_rows {
-                    if let JustifiedRow::Media { items, y, .. } = row {
-                        if items.iter().any(|(vi, _)| *vi == first) {
-                            return *y;
-                        }
-                    }
-                }
-                return 8.0;
-            }
-            for row in &self.justified_rows {
-                if let JustifiedRow::Header { sec_idx: si, y, .. } = row {
-                    if *si == sec_idx {
-                        return *y;
-                    }
-                }
-            }
-            return 8.0;
-        }
-
-        let cols = self.gallery_cols.max(1);
-        let cell_h = 178.0f32;
-        let hdr_h = SECTION_HDR_H;
-        let mut y = 8.0f32;
-        if self.grouping == TimelineGrouping::None {
-            let first = self
-                .sections
-                .get(sec_idx)
-                .and_then(|s| s.indices.first())
-                .copied()
-                .unwrap_or(0);
-            return y + (first / cols) as f32 * cell_h;
-        }
-        for (i, sec) in self.sections.iter().enumerate() {
-            if i == sec_idx {
-                return y;
-            }
-            let rows = sec.indices.len().div_ceil(cols);
-            y += hdr_h + rows as f32 * cell_h;
-        }
-        y
-    }
-
     fn visible_span_days(&self) -> i64 {
         let mut min_ts = i64::MAX;
         let mut max_ts = i64::MIN;
@@ -1243,17 +1594,30 @@ impl AppState {
     }
 
     fn item_at_scroll_frac(&self, frac: f32) -> Option<&MediaItem> {
-        let total = self.gallery_total_height();
+        let total = if self.scrubber_cache.total_h > 0.0 {
+            self.scrubber_cache.total_h
+        } else {
+            self.gallery_total_height()
+        };
         let target_y = frac.clamp(0.0, 1.0) * (total - self.gallery_viewport_h).max(0.0);
-        if self.grid_layout == GridLayoutMode::Justified {
-            for row in &self.justified_rows {
-                if let JustifiedRow::Media { items, y, height } = row {
-                    if *y + *height >= target_y {
-                        return items.first().and_then(|(vi, _)| self.item_at_visible(*vi));
+        if self.grid_layout == GridLayoutMode::Justified && !self.justified_rows.is_empty() {
+            let idx = self
+                .justified_rows
+                .partition_point(|row| match row {
+                    JustifiedRow::Header { y, height, .. }
+                    | JustifiedRow::Media { y, height, .. } => *y + *height < target_y,
+                });
+            for row in &self.justified_rows[idx.min(self.justified_rows.len())..] {
+                if let JustifiedRow::Media { items, .. } = row {
+                    if let Some((vi, _)) = items.first() {
+                        return self.item_at_visible(*vi);
                     }
                 }
             }
-            return self.visible_indices.last().and_then(|&i| self.all_items.get(i));
+            return self
+                .visible_indices
+                .last()
+                .and_then(|&i| self.all_items.get(i));
         }
         let sec_idx = self.section_index_at_y(target_y);
         let vis_idx = self
@@ -1266,38 +1630,117 @@ impl AppState {
     }
 
     fn section_index_at_y(&self, target_y: f32) -> usize {
-        if self.sections.is_empty() {
+        let ys = &self.scrubber_cache.section_ys;
+        if ys.is_empty() {
             return 0;
         }
-        let mut best = 0usize;
-        for i in 0..self.sections.len() {
-            if self.section_scroll_y(i) <= target_y + 24.0 {
-                best = i;
-            } else {
-                break;
-            }
-        }
-        best
+        let pos = ys.partition_point(|&y| y <= target_y + 24.0);
+        pos.saturating_sub(1).min(ys.len() - 1)
     }
 
-    /// Adaptive Immich / Google-Photos-style timeline ticks positioned proportionally along the rail.
-    pub fn build_smart_scrubber_ticks(&self) -> Vec<ScrubberTick> {
+    /// Recompute `section_ys`, 72-bin activity histogram, and adaptive date tick labels once per
+    /// layout/filter/resize change so pointer hover and drag stay instantaneous.
+    pub fn rebuild_scrubber_cache(&mut self) {
         use chrono::{DateTime, Datelike};
         let n = self.sections.len();
         if n == 0 {
-            return Vec::new();
+            self.scrubber_cache = ScrubberCache {
+                bins: vec![0.0; SCRUBBER_BINS],
+                major_ticks: Vec::new(),
+                section_ys: Vec::new(),
+                span_days: 0,
+                total_h: 0.0,
+            };
+            return;
         }
+
         let total_h = self.gallery_total_height().max(1.0);
         let rail_h = self.scrubber_rail_h.max(200.0);
         let span_days = self.visible_span_days();
 
-        let mut ticks = Vec::new();
+        // Compute every section Y offset in a single O(N) pass.
+        let mut section_ys = Vec::with_capacity(n);
+        if self.grid_layout == GridLayoutMode::Justified {
+            if self.grouping == TimelineGrouping::None {
+                let mut first_to_y: HashMap<usize, f32> = HashMap::new();
+                for row in &self.justified_rows {
+                    if let JustifiedRow::Media { items, y, .. } = row {
+                        for &(vi, _) in items {
+                            first_to_y.entry(vi).or_insert(*y);
+                        }
+                    }
+                }
+                for sec in &self.sections {
+                    let y = sec
+                        .indices
+                        .first()
+                        .and_then(|vi| first_to_y.get(vi).copied())
+                        .unwrap_or(8.0);
+                    section_ys.push(y);
+                }
+            } else {
+                section_ys.resize(n, 8.0);
+                for row in &self.justified_rows {
+                    if let JustifiedRow::Header { sec_idx, y, .. } = row {
+                        if let Some(slot) = section_ys.get_mut(*sec_idx) {
+                            *slot = *y;
+                        }
+                    }
+                }
+            }
+        } else {
+            let cols = self.gallery_cols.max(1);
+            let cell_h = 178.0f32;
+            if self.grouping == TimelineGrouping::None {
+                for sec in &self.sections {
+                    let first = sec.indices.first().copied().unwrap_or(0);
+                    section_ys.push(8.0 + (first / cols) as f32 * cell_h);
+                }
+            } else {
+                let mut y = 8.0f32;
+                for sec in &self.sections {
+                    section_ys.push(y);
+                    let rows = sec.indices.len().div_ceil(cols);
+                    y += SECTION_HDR_H + rows as f32 * cell_h;
+                }
+            }
+        }
+
+        // Build 72-bin content-density waveform matching true scroll positions.
+        let mut bins = vec![0.0f32; SCRUBBER_BINS];
+        for (sec_idx, sec) in self.sections.iter().enumerate() {
+            let y0 = section_ys[sec_idx].clamp(0.0, total_h);
+            let y1 = section_ys
+                .get(sec_idx + 1)
+                .copied()
+                .unwrap_or(total_h)
+                .clamp(y0, total_h);
+            let weight = (sec.indices.len() as f32).sqrt().max(0.5);
+            let b0 = ((y0 / total_h) * (SCRUBBER_BINS as f32))
+                .floor()
+                .clamp(0.0, (SCRUBBER_BINS - 1) as f32) as usize;
+            let b1 = ((y1 / total_h) * (SCRUBBER_BINS as f32))
+                .floor()
+                .clamp(b0 as f32, (SCRUBBER_BINS - 1) as f32) as usize;
+            for (bi, slot) in bins.iter_mut().enumerate().take(b1 + 1).skip(b0) {
+                let bump = if bi == b0 { weight * 1.15 } else { weight * 0.7 };
+                *slot += bump;
+            }
+        }
+        let max_bin = bins.iter().copied().fold(0.0f32, f32::max);
+        if max_bin > 0.0 {
+            for b in &mut bins {
+                *b = (*b / max_bin).clamp(0.0, 1.0);
+            }
+        }
+
+        // Build adaptive non-overlapping major date labels along the rail.
+        let mut major_ticks = Vec::new();
         let mut last_major_key: Option<String> = None;
         let mut last_major_px = -1000.0f32;
-        let mut last_minor_px = -1000.0f32;
 
         for (sec_idx, sec) in self.sections.iter().enumerate() {
-            let y = self.section_scroll_y(sec_idx);
+            let y = section_ys[sec_idx];
             let frac = (y / total_h).clamp(0.0, 1.0);
             let px = frac * rail_h;
             let first_ts = sec
@@ -1316,12 +1759,12 @@ impl AppState {
                     } else if span_days >= 14 {
                         (
                             dt.format("%G-W%V").to_string(),
-                            dt.format("%b %d").to_string(),
+                            dt.format("%b %-d").to_string(),
                         )
                     } else {
                         (
                             dt.format("%Y-%m-%d").to_string(),
-                            dt.format("%b %d").to_string(),
+                            dt.format("%b %-d").to_string(),
                         )
                     }
                 } else {
@@ -1332,40 +1775,44 @@ impl AppState {
             };
 
             let is_new_major = last_major_key.as_deref() != Some(major_key.as_str());
-            if is_new_major && (px - last_major_px >= 26.0 || sec_idx == 0) {
+            if is_new_major && (px - last_major_px >= 28.0 || sec_idx == 0) {
                 last_major_key = Some(major_key);
                 last_major_px = px;
-                last_minor_px = px;
-                ticks.push(ScrubberTick {
+                major_ticks.push(ScrubberTick {
                     frac,
                     label: Some(major_label),
-                    is_major: true,
-                });
-            } else if px - last_minor_px >= 12.0 && px - last_major_px >= 10.0 {
-                last_minor_px = px;
-                ticks.push(ScrubberTick {
-                    frac,
-                    label: None,
-                    is_major: false,
                 });
             }
         }
-        ticks
+
+        self.scrubber_cache = ScrubberCache {
+            bins,
+            major_ticks,
+            section_ys,
+            span_days,
+            total_h,
+        };
     }
 
-    /// Adaptive hover/drag tooltip label (more granular than rail labels).
+    /// Adaptive Immich / Google-Photos-style timeline ticks positioned proportionally along the rail.
+    #[cfg(test)]
+    pub fn build_smart_scrubber_ticks(&self) -> Vec<ScrubberTick> {
+        self.scrubber_cache.major_ticks.clone()
+    }
+
+    /// Adaptive hover/drag tooltip label (more granular than rail labels, e.g. `"Sat, 26 Sep 2026"`).
     pub fn scrubber_label_at_frac(&self, frac: f32) -> Option<String> {
         use chrono::DateTime;
         let item = self.item_at_scroll_frac(frac)?;
         let ms = item.captured_utc_ms?;
         let dt = DateTime::from_timestamp_millis(ms)?;
-        let span_days = self.visible_span_days();
+        let span_days = self.scrubber_cache.span_days;
         let lbl = if span_days > 540 {
             dt.format("%b %Y").to_string()
         } else if span_days >= 14 {
-            dt.format("%b %d, %Y").to_string()
+            dt.format("%a, %-d %b %Y").to_string()
         } else {
-            dt.format("%b %d · %H:%M").to_string()
+            dt.format("%b %-d · %H:%M").to_string()
         };
         Some(lbl)
     }
@@ -1517,13 +1964,12 @@ impl AppState {
         }
     }
 
-    pub fn request_filmstrip_thumbnails(&self) {
-        let Some(ref eng) = self.engine else { return };
+    pub fn request_filmstrip_thumbnails_range(&mut self, lo: usize, hi: usize) {
         if self.visible_indices.is_empty() {
             return;
         }
-        let lo = self.active_index.saturating_sub(12);
-        let hi = (self.active_index + 16).min(self.visible_indices.len());
+        let hi = hi.min(self.visible_indices.len());
+        let lo = lo.min(hi);
         let mut items = Vec::new();
         for vis_idx in lo..hi {
             if let Some(it) = self.item_at_visible(vis_idx) {
@@ -1536,9 +1982,41 @@ impl AppState {
                 }
             }
         }
-        if !items.is_empty() {
+        if items.is_empty() {
+            return;
+        }
+        let sig = Self::thumb_req_signature(&items);
+        if self.last_filmstrip_thumb_sig == Some(sig) {
+            return;
+        }
+        self.last_filmstrip_thumb_sig = Some(sig);
+        if let Some(ref eng) = self.engine {
             eng.send(CoreCommand::RequestThumbnails { items });
         }
+    }
+
+    pub fn request_filmstrip_thumbnails(&mut self) {
+        if self.visible_indices.is_empty() {
+            return;
+        }
+        let lo = self.active_index.saturating_sub(14);
+        let hi = (self.active_index + 18).min(self.visible_indices.len());
+        self.request_filmstrip_thumbnails_range(lo, hi);
+    }
+
+    pub fn stop_video_player(&mut self) {
+        if let Some((_, player)) = self.video_player.take() {
+            player.pause();
+        }
+        self.video_scrub_target = None;
+        self.video_last_time = 0.0;
+        self.video_last_playing = false;
+        self.video_last_seeking = false;
+        self.video_last_failed = None;
+        self.video.playing = false;
+        self.video.pts_ms = 0;
+        self.video.active_key = None;
+        self.video_pixels = None;
     }
 
     pub fn request_active_media(&mut self) {
@@ -1546,8 +2024,66 @@ impl AppState {
         self.loading_1to1 = false;
         let Some(item) = self.current_item().cloned() else {
             self.loading_full_key = None;
+            self.stop_video_player();
             return;
         };
+
+        if item.media_type == MediaType::Video {
+            self.loading_full_key = None;
+            if self.is_demo_mode {
+                self.stop_video_player();
+                self.video.active_key = Some(item.media_key);
+                self.video.duration_ms = item.exif_summary.duration_ms.unwrap_or(14_000);
+                self.video.pts_ms = 0;
+                self.video.playing = self.settings.autoplay_videos;
+                return;
+            }
+            if !item.last_known_path.exists() {
+                let name = item.file_name().to_string();
+                let key = item.media_key.clone();
+                self.stop_video_player();
+                self.evict_missing_keys(std::slice::from_ref(&key));
+                if let Some(ref eng) = self.engine {
+                    eng.send(CoreCommand::RemoveMissingItem { key });
+                }
+                self.show_toast(format!("Removed missing file {name}"), 2.5);
+                self.rebuild_visible_and_sections();
+                return;
+            }
+            if let Some(ref eng) = self.engine {
+                eng.send(CoreCommand::VideoClose);
+            }
+            let same_clip = self
+                .video_player
+                .as_ref()
+                .is_some_and(|(k, _)| k == &item.media_key);
+            if !same_clip {
+                self.stop_video_player();
+                let player = Player::file(&item.last_known_path);
+                if let Some(ref w) = self.waker {
+                    player.set_waker(w.clone());
+                }
+                player.set_muted(self.settings.muted);
+                player.set_looping(false);
+                if self.settings.autoplay_videos {
+                    player.play();
+                } else {
+                    player.preload();
+                }
+                self.video.active_key = Some(item.media_key.clone());
+                self.video.duration_ms = item.exif_summary.duration_ms.unwrap_or(0);
+                self.video.playing = self.settings.autoplay_videos;
+                self.video_last_playing = self.settings.autoplay_videos;
+                self.video_player = Some((item.media_key.clone(), player));
+            }
+            if self.engine.is_some() {
+                self.request_filmstrip_thumbnails();
+            }
+            return;
+        }
+
+        // Switching to a still image: tear down any live video player cleanly.
+        self.stop_video_player();
         if let Some(ref eng) = self.engine {
             let have_matching = self
                 .full_pixels
@@ -1560,17 +2096,7 @@ impl AppState {
                 Some(item.media_key.clone())
             };
 
-            if item.media_type == MediaType::Video {
-                eng.send(CoreCommand::VideoOpen {
-                    key: item.media_key.clone(),
-                    path: item.last_known_path.clone(),
-                    autoplay: self.settings.autoplay_videos,
-                });
-            } else {
-                self.video_pixels = None;
-                self.video.playing = false;
-                eng.send(CoreCommand::VideoClose);
-            }
+            eng.send(CoreCommand::VideoClose);
             let win = self
                 .nav_direction
                 .prefetch_window(self.active_index, self.visible_indices.len());
@@ -1578,6 +2104,9 @@ impl AppState {
                 .into_iter()
                 .filter_map(|vi| {
                     let it = self.item_at_visible(vi)?;
+                    if it.media_type != MediaType::Image {
+                        return None;
+                    }
                     Some((
                         it.media_key.clone(),
                         it.last_known_path.clone(),
@@ -1597,14 +2126,6 @@ impl AppState {
                 direction: self.nav_direction,
             });
             self.request_filmstrip_thumbnails();
-        } else if item.media_type == MediaType::Video {
-            self.video.active_key = Some(item.media_key);
-            self.video.duration_ms = item.exif_summary.duration_ms.unwrap_or(14_000);
-            self.video.pts_ms = 0;
-            self.video.playing = self.settings.autoplay_videos;
-        } else {
-            self.video_pixels = None;
-            self.video.playing = false;
         }
     }
 
@@ -1667,6 +2188,7 @@ impl AppState {
     pub fn toggle_sidebars(&mut self) {
         match &mut self.view_mode {
             ViewMode::Pillarbox => {
+                let was_left = self.pillarbox_sidebars_visible().0;
                 if let Some(item) = self.current_item().cloned() {
                     if self.should_auto_collapse(&item) {
                         if self.temp_overlay_sidebars_for.as_ref() == Some(&item.media_key) {
@@ -1677,6 +2199,12 @@ impl AppState {
                     } else {
                         self.user_hide_sidebars = !self.user_hide_sidebars;
                     }
+                }
+                if !was_left && self.pillarbox_sidebars_visible().0 {
+                    self.pending_filmstrip_center = true;
+                    self.pending_filmstrip_instant = true;
+                    self.last_filmstrip_thumb_sig = None;
+                    self.request_filmstrip_thumbnails();
                 }
             }
             ViewMode::Compare { show_inspector, .. } => {
@@ -2088,12 +2616,11 @@ impl AppState {
     pub(crate) fn return_to_view(&mut self, return_to: ReturnView, tx: &mut Tx) {
         match return_to {
             ReturnView::Gallery => {
+                self.stop_video_player();
                 if let Some(ref eng) = self.engine {
                     eng.send(CoreCommand::VideoClose);
                     eng.send(CoreCommand::TrimMemory);
                 }
-                self.video.playing = false;
-                self.video_pixels = None;
                 self.full_pixels.clear();
                 self.full_lru.clear();
                 self.native_1to1_key = None;
@@ -2164,7 +2691,9 @@ impl AppState {
     }
 
     pub fn open_folder(&mut self, path: PathBuf) {
+        self.stop_video_player();
         self.current_folder = Some(path.clone());
+        self.rescanning_in_place = false;
         self.selected_keys.clear();
         self.compare_select_mode = false;
         self.selection_mode = false;
@@ -2172,7 +2701,30 @@ impl AppState {
         self.gallery_scroll_y = 0.0;
         self.pending_gallery_scroll = None;
         self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.last_thumb_scroll_y = 0.0;
+        self.scanning = true;
+        if let Some(ref eng) = self.engine {
+            eng.send(CoreCommand::OpenFolder {
+                path,
+                include_subfolders: self.include_subfolders,
+            });
+        }
+    }
+
+    /// Re-run folder reconciliation in place without resetting gallery scroll or active item.
+    pub fn rescan_current_folder(&mut self) {
+        let Some(path) = self.current_folder.clone() else {
+            return;
+        };
+        if !path.is_dir() {
+            self.show_toast("Current folder is unavailable", 2.5);
+            return;
+        }
+        self.rescanning_in_place = true;
+        self.pending_gallery_scroll = Some(self.gallery_scroll_y);
+        self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.scanning = true;
         if let Some(ref eng) = self.engine {
             eng.send(CoreCommand::OpenFolder {
@@ -2186,6 +2738,7 @@ impl AppState {
     pub fn toggle_subfolders(&mut self) {
         self.include_subfolders = !self.include_subfolders;
         self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.rebuild_visible_and_sections();
         self.request_thumbnails_for_viewport();
         if let (Some(eng), Some(folder)) = (&self.engine, self.current_folder.clone()) {
@@ -2196,7 +2749,55 @@ impl AppState {
         }
     }
 
+    pub fn video_duration_secs(&self) -> f64 {
+        if let Some((_, ref player)) = self.video_player {
+            if let Some(d) = player.duration().filter(|d| *d > 0.0 && d.is_finite()) {
+                return d;
+            }
+        }
+        (self.video.duration_ms as f64 / 1000.0).max(0.0)
+    }
+
+    pub fn video_current_secs(&self) -> f64 {
+        if let Some(target) = self.video_scrub_target {
+            return target;
+        }
+        if let Some((_, ref player)) = self.video_player {
+            let t = player.time();
+            if t.is_finite() && t >= 0.0 {
+                return t;
+            }
+        }
+        (self.video.pts_ms as f64) / 1000.0
+    }
+
+    pub fn video_is_playing(&self) -> bool {
+        if let Some((_, ref player)) = self.video_player {
+            player.is_playing()
+        } else {
+            self.video.playing
+        }
+    }
+
     pub fn toggle_video_play(&mut self) {
+        if let Some((_, ref player)) = self.video_player {
+            if player.is_playing() {
+                player.pause();
+                self.video.playing = false;
+                self.video_last_playing = false;
+            } else {
+                let dur = player.duration().unwrap_or(0.0);
+                if matches!(player.state(), PlayerState::Ended)
+                    || (dur > 0.2 && player.time() >= dur - 0.15)
+                {
+                    player.seek(0.0);
+                }
+                player.play();
+                self.video.playing = true;
+                self.video_last_playing = true;
+            }
+            return;
+        }
         self.video.playing = !self.video.playing;
         if let Some(ref eng) = self.engine {
             eng.send(CoreCommand::VideoSetPlaying(self.video.playing));
@@ -2205,6 +2806,9 @@ impl AppState {
 
     pub fn toggle_video_mute(&mut self) {
         self.settings.muted = !self.settings.muted;
+        if let Some((_, ref player)) = self.video_player {
+            player.set_muted(self.settings.muted);
+        }
         if let Some(ref eng) = self.engine {
             eng.send(CoreCommand::VideoSetMuted(self.settings.muted));
             eng.send(CoreCommand::UpdateSettings(self.settings.clone()));
@@ -2215,15 +2819,46 @@ impl AppState {
         );
     }
 
-    pub fn seek_video_relative(&mut self, delta_ms: i64) {
-        let dur = self.video.duration_ms.max(1);
-        let next = (self.video.pts_ms as i64 + delta_ms).clamp(0, dur as i64) as u64;
-        self.video.pts_ms = next;
+    pub fn seek_video_to(&mut self, secs: f64, fast: bool) {
+        let dur = self.video_duration_secs();
+        let clamped = if dur > 0.0 {
+            secs.clamp(0.0, dur)
+        } else {
+            secs.max(0.0)
+        };
+        if let Some((_, ref player)) = self.video_player {
+            if fast {
+                player.seek_fast(clamped);
+            } else {
+                player.seek(clamped);
+            }
+            self.video.pts_ms = (clamped * 1000.0).round() as u64;
+            self.video_last_time = clamped;
+            return;
+        }
+        self.video.pts_ms = (clamped * 1000.0).round() as u64;
         if let Some(ref eng) = self.engine {
             eng.send(CoreCommand::VideoSeek {
-                target_ms: next,
-                throttle: false,
+                target_ms: self.video.pts_ms,
+                throttle: fast,
             });
+        }
+    }
+
+    pub fn seek_video_relative(&mut self, delta_ms: i64) {
+        let cur = self.video_current_secs();
+        let next = cur + (delta_ms as f64) / 1000.0;
+        self.seek_video_to(next, false);
+    }
+
+    pub fn step_video_frame(&mut self, delta: i32) {
+        if let Some((_, ref player)) = self.video_player {
+            if player.is_playing() {
+                player.pause();
+                self.video.playing = false;
+                self.video_last_playing = false;
+            }
+            player.step(delta);
         }
     }
 
@@ -2278,6 +2913,7 @@ impl AppState {
         self.filter.clear();
         self.date_filter_ui = DateFilterUi::default();
         self.last_thumb_req_sig = None;
+        self.last_filmstrip_thumb_sig = None;
         self.rebuild_visible_and_sections();
         self.request_visible_thumbnails();
     }

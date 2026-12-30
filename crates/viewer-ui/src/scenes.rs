@@ -293,7 +293,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(120),
             Some("FUJIFILM"),
             Some("X-T5"),
-            Some("Zuerich, Switzerland"),
+            Some("Lucerne, Switzerland"),
             ExifSummary {
                 format_badge: Some("JPG".into()),
                 focal_length_mm: Some(50.0),

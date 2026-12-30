@@ -28,3 +28,18 @@ pub fn trim_heap_memory() {
         let _ = libc::malloc_trim(0);
     }
 }
+
+/// Constrain glibc arena growth so multi-threaded image/video decoding does not retain
+/// ~2 GB of idle anonymous arena mappings. Must be called early in `main()`.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // GNU malloc.h ABI constants (stable across glibc versions):
+        const M_TRIM_THRESHOLD: libc::c_int = -1;
+        const M_MMAP_THRESHOLD: libc::c_int = -3;
+        const M_ARENA_MAX: libc::c_int = -8;
+        let _ = libc::mallopt(M_ARENA_MAX, 2);
+        let _ = libc::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let _ = libc::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}

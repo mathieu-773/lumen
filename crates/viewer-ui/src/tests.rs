@@ -782,3 +782,328 @@ fn shortcuts_search_filters_rows_and_esc_clears_first() {
     assert_eq!(rt.state.modal, Modal::None);
 }
 
+#[test]
+fn fuzzy_search_matches_subsequences_and_ranks_prefix_higher() {
+    use crate::theme::fuzzy_score;
+
+    let prefix = fuzzy_score("rot", "Rotate 90° clockwise").expect("prefix match");
+    let subseq = fuzzy_score("rot", "Filter favorites only").expect("subsequence match");
+    assert!(
+        prefix > subseq,
+        "expected prefix score ({prefix}) > subsequence score ({subseq})"
+    );
+    assert!(fuzzy_score("rscn", "Rescan current folder").is_some());
+    assert!(fuzzy_score("cpal", "Command palette").is_some());
+    assert!(fuzzy_score("zzz", "Rotate 90° clockwise").is_none());
+}
+
+#[test]
+fn shortcuts_slash_focuses_search_and_esc_clears() {
+    let (_tmp, mut rt) = make_rt();
+    send_key(&mut rt, Key::Text("?".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::Shortcuts);
+
+    // Pressing `/` while search is unfocused focuses the search input cleanly.
+    send_key(&mut rt, Key::Text("/".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::Shortcuts);
+
+    // Esc clears non-empty query first, then closes on the second Esc.
+    rt.state.shortcuts_search = rune::TextEdit::new("fav");
+    send_key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::Shortcuts);
+    assert!(rt.state.shortcuts_search.text.is_empty());
+
+    send_key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::None);
+}
+
+#[test]
+fn command_palette_opens_filters_and_executes() {
+    let (_tmp, mut rt) = make_rt();
+    let ctrl_shift = Mods {
+        ctrl: true,
+        shift: true,
+        ..Mods::NONE
+    };
+    send_key(&mut rt, Key::Text("p".into()), ctrl_shift);
+    assert_eq!(rt.state.modal, Modal::CommandPalette);
+
+    // Filter to pure grid toggle command and execute via Enter.
+    let initial_grouping = rt.state.grouping;
+    rt.state.palette_search = rune::TextEdit::new("pure grid");
+    rt.state.palette_selected = 0;
+    rt.frame(1.0 / 60.0);
+    assert!(crate::views::modals::command_palette_match_count(&rt.state) >= 1);
+
+    send_key(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::None);
+    assert_ne!(rt.state.grouping, initial_grouping);
+}
+
+#[test]
+fn quick_preview_dimensions_match_aspect_ratio_without_bars() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.viewport_w = 1440.0;
+    rt.state.viewport_h = 900.0;
+
+    // Landscape 16:9 item
+    let mut land = rt.state.all_items[0].clone();
+    land.media_type = MediaType::Image;
+    land.width = Some(1920);
+    land.height = Some(1080);
+    land.rotation_deg = 0;
+    let (lw, lh) = rt.state.quick_preview_card_size(&land);
+    let land_media_ar = lw / (lh - 80.0);
+    assert!(
+        (land_media_ar - (16.0 / 9.0)).abs() / (16.0 / 9.0) < 0.02,
+        "landscape media AR {land_media_ar:.3} drifted from 16:9"
+    );
+
+    // Portrait 9:16 item
+    let mut port = land.clone();
+    port.width = Some(1080);
+    port.height = Some(1920);
+    let (pw, ph) = rt.state.quick_preview_card_size(&port);
+    let port_media_ar = pw / (ph - 80.0);
+    assert!(
+        (port_media_ar - (9.0 / 16.0)).abs() / (9.0 / 16.0) < 0.02,
+        "portrait media AR {port_media_ar:.3} drifted from 9:16"
+    );
+    assert!(pw < lw, "portrait preview card ({pw}) must be narrower than landscape ({lw})");
+}
+
+#[test]
+fn scrubber_cache_computes_density_bins_and_binary_searches_dates() {
+    let (_tmp, mut rt) = make_rt();
+    let base_ms = 1_750_000_000_000i64;
+    for (i, it) in rt.state.all_items.iter_mut().enumerate() {
+        it.captured_utc_ms = Some(base_ms + (i as i64) * 5 * 86_400_000);
+    }
+    rt.state.scrubber_rail_h = 640.0;
+    rt.state.rebuild_visible_and_sections();
+
+    assert_eq!(rt.state.scrubber_cache.bins.len(), crate::state::SCRUBBER_BINS);
+    assert!(
+        rt.state
+            .scrubber_cache
+            .bins
+            .iter()
+            .any(|&b| b > 0.0 && b <= 1.0),
+        "expected normalized non-zero density bins"
+    );
+    assert_eq!(
+        rt.state.scrubber_cache.section_ys.len(),
+        rt.state.sections.len()
+    );
+    let lbl_start = rt.state.scrubber_label_at_frac(0.0);
+    let lbl_end = rt.state.scrubber_label_at_frac(1.0);
+    assert!(lbl_start.is_some());
+    assert!(lbl_end.is_some());
+    assert_ne!(lbl_start, lbl_end);
+}
+
+#[test]
+fn d_key_rejects_active_item_and_respects_custom_rebinds() {
+    use viewer_core::model::{KeyAction, KeyBinding};
+
+    let (_tmp, mut rt) = make_rt();
+    // 1. Bare `d` rejects in Gallery View.
+    let k0 = rt.state.current_item().unwrap().media_key.clone();
+    let was_rej = rt.state.current_item().unwrap().is_rejected;
+    send_key(&mut rt, Key::Text("d".into()), Mods::NONE);
+    assert_eq!(rt.state.item_by_key(&k0).unwrap().is_rejected, !was_rej);
+
+    // 2. Bare `d` toggles back in Pillarbox View.
+    send_key(&mut rt, Key::Enter, Mods::NONE);
+    assert_eq!(rt.state.view_mode, ViewMode::Pillarbox);
+    send_key(&mut rt, Key::Text("d".into()), Mods::NONE);
+    assert_eq!(rt.state.item_by_key(&k0).unwrap().is_rejected, was_rej);
+
+    // 3. Bare `d` works in QuickPreview too.
+    send_key(&mut rt, Key::Escape, Mods::NONE);
+    send_key(&mut rt, Key::Text(" ".into()), Mods::NONE);
+    assert_eq!(rt.state.modal, Modal::QuickPreview);
+    send_key(&mut rt, Key::Text("d".into()), Mods::NONE);
+    assert_eq!(rt.state.item_by_key(&k0).unwrap().is_rejected, !was_rej);
+    send_key(&mut rt, Key::Text(" ".into()), Mods::NONE);
+
+    // 4. Custom rebinding of another action (RotateCw) to `d` wins over the fixed alias.
+    rt.state
+        .settings
+        .set_binding(KeyAction::RotateCw, KeyBinding::plain("d"));
+    let rej_before = rt.state.item_by_key(&k0).unwrap().is_rejected;
+    let rot_before = rt.state.item_by_key(&k0).unwrap().rotation_deg;
+    send_key(&mut rt, Key::Text("d".into()), Mods::NONE);
+    assert_eq!(rt.state.item_by_key(&k0).unwrap().is_rejected, rej_before);
+    assert_eq!(
+        rt.state.item_by_key(&k0).unwrap().rotation_deg,
+        (rot_before + 90) % 360
+    );
+}
+
+#[test]
+fn day_headers_aggregate_up_to_three_locations_and_labs_subdivides_days() {
+    use chrono::{TimeZone, Utc};
+
+    // Pure formatting checks
+    assert_eq!(crate::state::format_day_locations(&[]), None);
+    assert_eq!(
+        crate::state::format_day_locations(&[
+            "Zuerich, Switzerland".into(),
+            "Lucerne, Switzerland".into(),
+        ]),
+        Some("Zuerich, Lucerne, Switzerland".into())
+    );
+    assert_eq!(
+        crate::state::format_day_locations(&[
+            "Zuerich, Switzerland".into(),
+            "Shanghai, China".into(),
+        ]),
+        Some("Zuerich, Switzerland · Shanghai, China".into())
+    );
+    assert_eq!(
+        crate::state::format_day_locations(&[
+            "A, Switzerland".into(),
+            "B, Switzerland".into(),
+            "C, Switzerland".into(),
+            "D, Switzerland".into(),
+        ]),
+        Some("A, B, C, Switzerland (+1)".into())
+    );
+
+    let (_tmp, mut rt) = make_rt();
+    assert!(!rt.state.settings.labs_split_days_by_location);
+
+    // Build a single day starting with a GPS-less item followed by Zuerich -> nearby jitter -> Lucerne -> no-GPS tail.
+    let base = Utc.with_ymd_and_hms(2026, 11, 2, 8, 0, 0).unwrap().timestamp_millis();
+    let template = rt.state.all_items[0].clone();
+    let mk_item = |id: &str, min_off: i64, loc: Option<&str>, gps: Option<(f64, f64)>| {
+        let mut it = template.clone();
+        it.media_key = viewer_core::model::MediaKey(id.into());
+        it.captured_utc_ms = Some(base + min_off * 60_000);
+        it.tz_offset_min = Some(60);
+        it.location_label = loc.map(Into::into);
+        it.gps_lat = gps.map(|g| g.0);
+        it.gps_lon = gps.map(|g| g.1);
+        it
+    };
+    rt.state.all_items = vec![
+        mk_item("i0", 0, None, None),
+        mk_item("i1", 10, Some("Zuerich, Switzerland"), Some((47.3769, 8.5417))),
+        // ~6 km away across municipal border: should NOT split under Labs.
+        mk_item("i2", 20, Some("Kloten, Switzerland"), Some((47.4510, 8.5650))),
+        // ~40 km away: SHOULD split under Labs.
+        mk_item("i3", 60, Some("Lucerne, Switzerland"), Some((47.0502, 8.3093))),
+        mk_item("i4", 70, None, None),
+    ];
+    rt.state.rebuild_key_index();
+    rt.state.rebuild_visible_and_sections();
+
+    // Default (Labs off): single Day section, still captures all 3 locations even though item 0 had no GPS.
+    assert_eq!(rt.state.sections.len(), 1);
+    assert!(!rt.state.sections[0].is_location_subdivider);
+    assert_eq!(
+        rt.state.sections[0].locations_summary.as_deref(),
+        Some("Zuerich, Kloten, Lucerne, Switzerland")
+    );
+
+    // Labs on: splits on >= 10 km city-level change (Zuerich/Kloten stay together, Lucerne splits; leading/trailing None attach cleanly).
+    rt.state.settings.labs_split_days_by_location = true;
+    rt.state.rebuild_visible_and_sections();
+    assert_eq!(rt.state.sections.len(), 2);
+    assert!(!rt.state.sections[0].is_location_subdivider);
+    assert_eq!(rt.state.sections[0].indices.len(), 3); // i0, i1, i2
+    assert!(rt.state.sections[1].is_location_subdivider);
+    assert_eq!(rt.state.sections[1].label, "Lucerne, Switzerland");
+    assert_eq!(rt.state.sections[1].indices.len(), 2); // i3, i4
+}
+
+#[test]
+fn loupe_pins_exact_hovered_pixel_and_centers_when_off_image() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.zoom.canvas_w = 1000.0;
+    rt.state.zoom.canvas_h = 800.0;
+    rt.state.zoom.device_scale = 1.0;
+    rt.state.zoom.loupe_active = true;
+
+    // 16:9 image fitted into 1000x800 sits at [0, 118.75, 1000, 562.5].
+    let ar = 16.0 / 9.0;
+    let [ix, iy, iw, ih] = crate::state::fitted_image_rect(1000.0, 800.0, ar);
+    assert!((ix - 0.0).abs() < 0.01 && (iw - 1000.0).abs() < 0.01);
+    assert!((iy - 118.75).abs() < 0.1 && (ih - 562.5).abs() < 0.1);
+
+    // Pointer inside visible image rect -> exact point stays pinned under cursor.
+    let (u, v) = (275.0f32, 320.0f32);
+    rt.state.zoom.pointer_in_canvas = true;
+    rt.state.zoom.pointer_x = u;
+    rt.state.zoom.pointer_y = v;
+    let s = 2.5f32;
+    let (ox, oy) = rt.state.zoom.effective_pan_for(ar, s);
+    let drawn_u = 500.0 + ox + (u - 500.0) * s;
+    let drawn_v = 400.0 + oy + (v - 400.0) * s;
+    assert!((drawn_u - u).abs() < 0.01, "expected x pinned at {u}, got {drawn_u}");
+    assert!((drawn_v - v).abs() < 0.01, "expected y pinned at {v}, got {drawn_v}");
+
+    // Pointer on black letterbox margin above visible image -> falls back to center (0, 0).
+    rt.state.zoom.pointer_y = 20.0;
+    assert_eq!(rt.state.zoom.effective_pan_for(ar, s), (0.0, 0.0));
+
+    // Pointer outside canvas -> falls back to center (0, 0).
+    rt.state.zoom.pointer_y = 400.0;
+    rt.state.zoom.pointer_in_canvas = false;
+    assert_eq!(rt.state.zoom.effective_pan_for(ar, s), (0.0, 0.0));
+}
+
+#[test]
+fn toggle_sidebars_schedules_filmstrip_center_and_resets_thumb_sig() {
+    let (_tmp, mut rt) = make_rt();
+    send_key(&mut rt, Key::Enter, Mods::NONE); // Pillarbox, index 0 (4:3)
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (true, true));
+
+    // Direct toggle_sidebars() hide + show on normal item (index 0): flags armed before frame.
+    rt.state.toggle_sidebars();
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (false, false));
+    rt.state.pending_filmstrip_center = false;
+    rt.state.pending_filmstrip_instant = false;
+    rt.state.last_filmstrip_thumb_sig = Some((42, 5));
+    rt.state.toggle_sidebars();
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (true, true));
+    assert!(rt.state.pending_filmstrip_center);
+    assert!(rt.state.pending_filmstrip_instant);
+    assert_eq!(rt.state.last_filmstrip_thumb_sig, None);
+    rt.frame(1.0 / 60.0);
+
+    // Direct toggle_sidebars() show on auto-collapsed wide item (index 2): flags armed before frame.
+    rt.state.step_to(2);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (false, false));
+    rt.state.pending_filmstrip_center = false;
+    rt.state.pending_filmstrip_instant = false;
+    rt.state.last_filmstrip_thumb_sig = Some((99, 3));
+    rt.state.toggle_sidebars();
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (true, true));
+    assert!(rt.state.pending_filmstrip_center);
+    assert!(rt.state.pending_filmstrip_instant);
+    assert_eq!(rt.state.last_filmstrip_thumb_sig, None);
+    rt.frame(1.0 / 60.0);
+
+    // Keyboard `i` roundtrip on wide item (index 2) and normal item (index 0).
+    send_key(&mut rt, Key::Text("i".into()), Mods::NONE);
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (false, false));
+    rt.state.last_filmstrip_thumb_sig = Some((7, 1));
+    send_key(&mut rt, Key::Text("i".into()), Mods::NONE);
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (true, true));
+    assert_eq!(rt.state.last_filmstrip_thumb_sig, None);
+
+    rt.state.step_to(0);
+    rt.frame(1.0 / 60.0);
+    send_key(&mut rt, Key::Text("i".into()), Mods::NONE);
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (false, false));
+    rt.state.last_filmstrip_thumb_sig = Some((11, 2));
+    send_key(&mut rt, Key::Text("i".into()), Mods::NONE);
+    assert_eq!(rt.state.pillarbox_sidebars_visible(), (true, true));
+    assert_eq!(rt.state.last_filmstrip_thumb_sig, None);
+}
+
+
+

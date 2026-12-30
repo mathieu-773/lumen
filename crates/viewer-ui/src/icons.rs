@@ -179,3 +179,27 @@ pub static FILTER_X: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M3 5h18l-7 8v6l-4-2v-4L3 5z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/>"#,
 };
+
+pub static HEART_FILLED: Icon = Icon {
+    name: "lumen-heart-filled",
+    view: 24.0,
+    body: r#"<path d="M20.8 5.6a5 5 0 0 0-7.1 0L12 7.3l-1.7-1.7a5 5 0 0 0-7.1 7.1l1.7 1.7L12 21l7.1-6.6 1.7-1.7a5 5 0 0 0 0-7.1z" fill="currentColor" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/>"#,
+};
+
+pub static TRASH: Icon = Icon {
+    name: "lumen-trash",
+    view: 24.0,
+    body: r#"<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static REFRESH: Icon = Icon {
+    name: "lumen-refresh",
+    view: 24.0,
+    body: r#"<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static TERMINAL: Icon = Icon {
+    name: "lumen-terminal",
+    view: 24.0,
+    body: r#"<path d="M5 7l5 5-5 5M12 17h7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

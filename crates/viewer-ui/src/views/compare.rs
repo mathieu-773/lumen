@@ -14,8 +14,10 @@ pub fn build_compare(
     focused_pane: usize,
     show_inspector: bool,
 ) -> El {
-    let scale = s.zoom.effective_scale();
-    let (pan_x, pan_y) = s.zoom.effective_pan();
+    let focused_item = keys.get(focused_pane).and_then(|k| s.item_by_key(k));
+    let scale = s.zoom.effective_scale_for(focused_item);
+    let aspect = focused_item.map(|it| it.aspect_ratio()).unwrap_or(4.0 / 3.0);
+    let (pan_x, pan_y) = s.zoom.effective_pan_for(aspect, scale);
 
     let grid = if keys.len() <= 2 {
         let mut r = row().key("compare-2up").grow(1.0).h_full().min_h(0.0).gap(6.0).px(6.0).py(6.0);
@@ -83,7 +85,9 @@ fn build_pane(
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fit)
                 .scale(scale)
-                .offset(pan_x, pan_y);
+                .scale_motion(rune::Anim::INSTANT)
+                .offset(pan_x, pan_y)
+                .offset_motion(rune::Anim::INSTANT);
             if let Some(it) = item {
                 let rot_delta = (it.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
                 if rot_delta != 0 {
@@ -115,6 +119,36 @@ fn build_pane(
                 theme::border_subtle()
             },
         )
+        .on_layout_bounds(move |s: &mut AppState, rect, _bounds| {
+            let is_focused = matches!(
+                s.view_mode,
+                ViewMode::Compare { focused_pane, .. } if focused_pane == pane_idx
+            );
+            if is_focused && rect[2] > 60.0 && rect[3] > 60.0 {
+                s.zoom.canvas_w = rect[2];
+                s.zoom.canvas_h = rect[3];
+            }
+        })
+        .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut rune::Tx| {
+            s.zoom.pointer_in_canvas = hovered;
+            if !hovered && s.zoom.loupe_active {
+                tx.instant();
+            }
+        })
+        .on_pointer_move_local(|s: &mut AppState, ev: rune::PointerEvent, tx: &mut rune::Tx| {
+            if ev.w > 1.0 && ev.h > 1.0 {
+                s.zoom.canvas_w = ev.w;
+                s.zoom.canvas_h = ev.h;
+                s.zoom.pointer_x = ev.x;
+                s.zoom.pointer_y = ev.y;
+                s.zoom.pointer_in_canvas = true;
+                s.zoom.cursor_x = (ev.x / ev.w).clamp(0.0, 1.0);
+                s.zoom.cursor_y = (ev.y / ev.h).clamp(0.0, 1.0);
+                if s.zoom.loupe_active {
+                    tx.instant();
+                }
+            }
+        })
         .on_press(move |s: &mut AppState| {
             if let ViewMode::Compare {
                 ref mut focused_pane, ..
@@ -123,24 +157,28 @@ fn build_pane(
                 *focused_pane = pane_idx;
             }
         })
-        .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, _tx| {
+        .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, tx| {
             if ev.cancelled {
                 return false;
             }
             s.zoom.zoom_at(1.0 + ev.delta, ev.x, ev.y);
+            tx.instant();
             true
         })
-        .on_wheel(|s: &mut AppState, ev, _tx| {
+        .on_wheel(|s: &mut AppState, ev, tx| {
             if ev.precise && !ev.mods.ctrl && !ev.mods.cmd && s.zoom.scale > 1.01 {
                 s.zoom.pan_by(-ev.dx, -ev.dy);
+                tx.instant();
                 return true;
             }
             s.zoom.zoom_by_wheel(ev.dy, ev.precise, ev.x, ev.y);
+            tx.instant();
             true
         })
-        .on_drag(|s: &mut AppState, drag, _tx| {
+        .on_drag(|s: &mut AppState, drag, tx| {
             if drag.phase == Phase::Down && drag.clicks >= 2 {
                 s.zoom.reset();
+                tx.instant();
                 return;
             }
             if drag.phase == Phase::Down {
@@ -149,6 +187,7 @@ fn build_pane(
                 s.zoom.pan_x = drag.data_xy[0] + drag.dx;
                 s.zoom.pan_y = drag.data_xy[1] + drag.dy;
                 s.zoom.clamp_pan();
+                tx.instant();
             }
         })
         .child(media_el);
