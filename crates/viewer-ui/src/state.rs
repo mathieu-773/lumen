@@ -6,10 +6,11 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{Pixels, Player, PlayerState, TextEdit, Tx, Waker};
+use rune::{Live, Pixels, Player, PlayerState, TextEdit, Tx, Waker};
 use viewer_core::cache::ram::NavDirection;
 use viewer_core::engine::{CoreCommand, CoreEngine, CoreEvent};
 use viewer_core::logging::global_log_handle;
+use viewer_core::metadata::geocode::ReverseGeocoder;
 use viewer_core::metadata::timestamp::timeline_bucket;
 use viewer_core::model::{
     AppSettings, CullingField, CullingMutation, ExportFilter, ExportFormat, ExportRequest,
@@ -22,7 +23,8 @@ use viewer_core::store::undo::UndoStack;
 
 use crate::scenes::build_demo_dataset;
 
-const THUMB_LRU_CAP: usize = 180;
+const THUMB_LRU_MAX_BYTES: usize = 384 * 1024 * 1024;
+const THUMB_LRU_MAX_ITEMS: usize = 420;
 const FULL_PIXELS_LRU_CAP: usize = 6;
 pub const JUSTIFIED_TARGET_H: f32 = 210.0;
 pub const JUSTIFIED_GAP: f32 = 4.0;
@@ -154,8 +156,12 @@ impl PillarboxFocusRegion {
 pub struct TimelineSectionData {
     pub key: String,
     pub label: String,
-    /// Concise multi-location summary for Day headers (up to 3 distinct cities).
-    pub locations_summary: Option<String>,
+    /// Distinct metro-clustered place pills for Day headers (max 3 shown).
+    pub location_pills: Vec<String>,
+    /// Count of additional distinct location clusters beyond the 3 shown pills.
+    pub extra_locations_count: usize,
+    /// Total distinct location clusters across the day when Labs split is active on the day header.
+    pub split_locations_count: Option<usize>,
     /// `true` for experimental Labs city-change sub-dividers within a day.
     pub is_location_subdivider: bool,
     pub indices: Vec<usize>,
@@ -182,44 +188,49 @@ pub fn fitted_image_rect(canvas_w: f32, canvas_h: f32, aspect_ratio: f32) -> [f3
     [x, y, img_w, img_h]
 }
 
-/// Format up to 3 unique day locations concisely, collapsing a shared trailing country suffix.
-pub fn format_day_locations(locs: &[String]) -> Option<String> {
-    let mut unique: Vec<String> = Vec::new();
-    for raw in locs {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !unique.iter().any(|u| u.eq_ignore_ascii_case(trimmed)) {
-            unique.push(trimmed.to_string());
+fn city_part(label: &str) -> &str {
+    label.split_once(", ").map(|(c, _)| c).unwrap_or(label)
+}
+
+/// Returns `true` when two location observations belong to the same metro cluster
+/// (matching city name or within the larger population-scaled metro radius).
+pub fn same_location_cluster(
+    a_label: &str,
+    a_gps: Option<(f64, f64)>,
+    b_label: &str,
+    b_gps: Option<(f64, f64)>,
+) -> bool {
+    if city_part(a_label.trim()).eq_ignore_ascii_case(city_part(b_label.trim())) {
+        return true;
+    }
+    if let (Some((la1, lo1)), Some((la2, lo2))) = (a_gps, b_gps) {
+        let geo = ReverseGeocoder::global();
+        let radius = geo.cluster_radius_km(la1, lo1).max(geo.cluster_radius_km(la2, lo2));
+        return haversine_km(la1, lo1, la2, lo2) <= radius;
+    }
+    false
+}
+
+/// Cluster day location observations into distinct pills (up to 3 shown, plus overflow count)
+/// without collapsing shared country suffixes or implying chronological arrows.
+pub fn cluster_day_locations(entries: &[(String, Option<(f64, f64)>)]) -> (Vec<String>, usize) {
+    let mut clusters: Vec<(String, Option<(f64, f64)>)> = Vec::new();
+    for (raw_label, gps) in entries {
+        let trimmed = raw_label.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let exists = clusters
+            .iter()
+            .any(|(lbl, cg)| same_location_cluster(lbl, *cg, trimmed, *gps));
+        if !exists {
+            clusters.push((trimmed.to_string(), *gps));
         }
     }
-    if unique.is_empty() {
-        return None;
-    }
-    if unique.len() == 1 {
-        return Some(unique.into_iter().next().unwrap());
-    }
-    let extra = unique.len().saturating_sub(3);
-    let shown = &unique[..unique.len().min(3)];
-
-    let split_all: Option<Vec<(&str, &str)>> = shown
-        .iter()
-        .map(|s| s.rsplit_once(", "))
-        .collect();
-    let mut formatted = if let Some(pairs) = split_all {
-        let country = pairs[0].1;
-        if pairs.iter().all(|(_, c)| c.eq_ignore_ascii_case(country)) {
-            let cities: Vec<&str> = pairs.iter().map(|(city, _)| *city).collect();
-            format!("{}, {country}", cities.join(", "))
-        } else {
-            shown.join(" · ")
-        }
-    } else {
-        shown.join(" · ")
-    };
-
-    if extra > 0 {
-        formatted.push_str(&format!(" (+{extra})"));
-    }
-    Some(formatted)
+    let total = clusters.len();
+    let extra = total.saturating_sub(3);
+    let pills = clusters.into_iter().take(3).map(|(l, _)| l).collect();
+    (pills, extra)
 }
 
 fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -237,13 +248,7 @@ fn is_city_level_change(
     next_label: &str,
     next_gps: Option<(f64, f64)>,
 ) -> bool {
-    if prev_label.eq_ignore_ascii_case(next_label) {
-        return false;
-    }
-    match (prev_gps, next_gps) {
-        (Some((la1, lo1)), Some((la2, lo2))) => haversine_km(la1, lo1, la2, lo2) >= 10.0,
-        _ => true,
-    }
+    !same_location_cluster(prev_label, prev_gps, next_label, next_gps)
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +265,10 @@ pub struct ZoomPanState {
     pub device_scale: f32,
     pub canvas_w: f32,
     pub canvas_h: f32,
+    pub dragging: bool,
+    pub last_drag_t: Option<std::time::Instant>,
+    pub last_drag_xy: [f32; 2],
+    pub drag_vel: [f32; 2],
 }
 
 impl Default for ZoomPanState {
@@ -277,6 +286,10 @@ impl Default for ZoomPanState {
             device_scale: 1.0,
             canvas_w: 960.0,
             canvas_h: 720.0,
+            dragging: false,
+            last_drag_t: None,
+            last_drag_xy: [0.0, 0.0],
+            drag_vel: [0.0, 0.0],
         }
     }
 }
@@ -287,6 +300,57 @@ impl ZoomPanState {
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.loupe_active = false;
+        self.dragging = false;
+        self.last_drag_t = None;
+        self.last_drag_xy = [0.0, 0.0];
+        self.drag_vel = [0.0, 0.0];
+    }
+
+    pub fn note_drag_start(&mut self, x: f32, y: f32) {
+        self.dragging = true;
+        self.last_drag_t = Some(std::time::Instant::now());
+        self.last_drag_xy = [x, y];
+        self.drag_vel = [0.0, 0.0];
+    }
+
+    pub fn note_drag_move(&mut self, x: f32, y: f32) {
+        let now = std::time::Instant::now();
+        if let Some(prev_t) = self.last_drag_t {
+            let dt = now.duration_since(prev_t).as_secs_f32();
+            if (0.001..=0.15).contains(&dt) {
+                let vx = (x - self.last_drag_xy[0]) / dt;
+                let vy = (y - self.last_drag_xy[1]) / dt;
+                self.drag_vel[0] = self.drag_vel[0] * 0.45 + vx * 0.55;
+                self.drag_vel[1] = self.drag_vel[1] * 0.45 + vy * 0.55;
+                self.last_drag_t = Some(now);
+                self.last_drag_xy = [x, y];
+            } else if dt > 0.15 {
+                self.drag_vel = [0.0, 0.0];
+                self.last_drag_t = Some(now);
+                self.last_drag_xy = [x, y];
+            }
+        } else {
+            self.last_drag_t = Some(now);
+            self.last_drag_xy = [x, y];
+        }
+    }
+
+    /// End a pan drag, applying subtle inertial coasting when released faster than 90 px/s.
+    /// Returns `true` when coasting was applied (caller should omit `tx.instant()`).
+    pub fn finish_drag_with_coast(&mut self) -> bool {
+        self.dragging = false;
+        let vel = self.drag_vel;
+        self.last_drag_t = None;
+        self.drag_vel = [0.0, 0.0];
+        let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+        if self.scale > 1.01 && speed > 90.0 {
+            self.pan_x += vel[0] * 0.14;
+            self.pan_y += vel[1] * 0.14;
+            self.clamp_pan();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn loupe_scale_for(&self, item: Option<&MediaItem>) -> f32 {
@@ -394,16 +458,17 @@ impl ZoomPanState {
         self.clamp_pan();
     }
 
+    /// GNOME Loupe-matching scroll zoom direction: `dy > 0.0` zooms IN, `dy < 0.0` zooms OUT.
     pub fn zoom_by_wheel(&mut self, dy: f32, precise: bool, local_x: f32, local_y: f32) {
         if dy.abs() < 1e-4 {
             return;
         }
         let factor = if precise {
-            (-dy * 0.008).clamp(-0.35, 0.35).exp()
-        } else if dy < 0.0 {
-            1.15
+            (dy * 0.008).clamp(-0.35, 0.35).exp()
+        } else if dy > 0.0 {
+            1.18
         } else {
-            1.0 / 1.15
+            1.0 / 1.18
         };
         self.zoom_at(factor, local_x, local_y);
     }
@@ -525,6 +590,7 @@ pub struct AppState {
     pub scrubber_hover_frac: Option<f32>,
     pub scrubber_dragging: bool,
     pub scrubber_rail_h: f32,
+    pub scrubber_thumb_offset: Live<[f32; 2]>,
     pub scrubber_cache: ScrubberCache,
     pub gallery_focus: GalleryFocusRegion,
     pub pillarbox_focus: PillarboxFocusRegion,
@@ -564,7 +630,9 @@ pub struct AppState {
     pub copied_log_until: Option<f64>,
 
     // Bounded GPU texture caches (zero duplicate raw RGBA copies via Pixels::from_shared!)
-    pub thumb_pixels: HashMap<MediaKey, (u16, Pixels)>,
+    pub thumb_pixels: HashMap<MediaKey, (u16, usize, Pixels)>,
+    pub thumb_pixels_bytes: usize,
+    pub visible_thumb_keys: HashSet<MediaKey>,
     pub thumb_lru: VecDeque<MediaKey>,
     pub full_pixels: HashMap<MediaKey, (u16, bool, Pixels)>,
     pub full_lru: VecDeque<MediaKey>,
@@ -645,6 +713,7 @@ impl AppState {
             scrubber_hover_frac: None,
             scrubber_dragging: false,
             scrubber_rail_h: (viewport_h - 260.0).max(200.0),
+            scrubber_thumb_offset: Live::new([0.0, 0.0]),
             scrubber_cache: ScrubberCache::default(),
             gallery_focus: GalleryFocusRegion::Grid,
             pillarbox_focus: PillarboxFocusRegion::Canvas,
@@ -673,6 +742,8 @@ impl AppState {
             copied_path_until: None,
             copied_log_until: None,
             thumb_pixels: HashMap::new(),
+            thumb_pixels_bytes: 0,
+            visible_thumb_keys: HashSet::new(),
             thumb_lru: VecDeque::new(),
             full_pixels: HashMap::new(),
             full_lru: VecDeque::new(),
@@ -692,6 +763,8 @@ impl AppState {
         self.all_items = demo.items;
         self.current_folder = Some(PathBuf::from("/home/user/Trips/2026-10"));
         self.thumb_pixels.clear();
+        self.thumb_pixels_bytes = 0;
+        self.visible_thumb_keys.clear();
         self.thumb_lru.clear();
         self.full_pixels.clear();
         self.full_lru.clear();
@@ -951,9 +1024,11 @@ impl AppState {
                 CoreEvent::CacheCleared { freed_bytes } => {
                     self.disk_cache_bytes = 0;
                     self.thumb_pixels.clear();
+                    self.thumb_pixels_bytes = 0;
+                    self.visible_thumb_keys.clear();
                     self.thumb_lru.clear();
                     self.last_thumb_req_sig = None;
-        self.last_filmstrip_thumb_sig = None;
+                    self.last_filmstrip_thumb_sig = None;
                     need_thumbs = true;
                     self.show_toast(
                         format!(
@@ -1012,7 +1087,10 @@ impl AppState {
         self.all_items.retain(|it| !drop_set.contains(&it.media_key));
         self.rebuild_key_index();
         for k in keys {
-            self.thumb_pixels.remove(k);
+            if let Some((_, bytes, _)) = self.thumb_pixels.remove(k) {
+                self.thumb_pixels_bytes = self.thumb_pixels_bytes.saturating_sub(bytes);
+            }
+            self.visible_thumb_keys.remove(k);
             self.thumb_lru.retain(|x| x != k);
             self.remove_full_pixels(k);
             self.selected_keys.remove(k);
@@ -1167,26 +1245,49 @@ impl AppState {
     /// Compute Quick Preview card `(width, height)` fitted to the active media's true aspect ratio
     /// inside the viewport so neither landscape nor portrait previews display empty bars.
     pub fn quick_preview_card_size(&self, item: &MediaItem) -> (f32, f32) {
-        let max_w = (self.viewport_w - 140.0).clamp(360.0, 1280.0);
-        let max_h = (self.viewport_h - 120.0).clamp(280.0, 840.0);
+        let max_w = (self.viewport_w - 64.0).max(360.0);
+        let max_h = (self.viewport_h - 56.0).max(280.0);
         // Header (42) + 2x 1px hairlines + Footer (36) = 80 px fixed chrome.
         let chrome_h = 80.0f32;
         let media_max_h = (max_h - chrome_h).max(160.0);
 
         let mut ar = item.aspect_ratio();
         if item.media_type == MediaType::Video {
+            let mut got_player_ar = false;
             if let Some((ref vk, ref player)) = self.video_player {
                 if vk == &item.media_key {
                     if let Some((nw, nh)) = player.natural_size() {
                         if nw > 0 && nh > 0 {
-                            let rot = (item.exif_summary.video_rotation_deg.unwrap_or(0)
-                                + item.rotation_deg)
-                                % 360;
+                            let meta_rot = item.exif_summary.video_rotation_deg.unwrap_or(0);
+                            let mut rot = (meta_rot + item.rotation_deg) % 360;
+                            if let Some((iw, ih)) = item.effective_dimensions() {
+                                if meta_rot % 180 == 90 && (nw >= nh) == (iw >= ih) {
+                                    rot = item.rotation_deg % 360;
+                                }
+                            }
                             let (dw, dh) = if rot % 180 == 90 { (nh, nw) } else { (nw, nh) };
                             ar = dw as f32 / dh as f32;
+                            got_player_ar = true;
                         }
                     }
                 }
+            }
+            if !got_player_ar {
+                if let Some((px, baked_rot)) = self.full_for(item) {
+                    let (pw, ph) = px.size();
+                    if pw > 0 && ph > 0 {
+                        let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
+                        let (dw, dh) = if rot_delta % 180 == 90 { (ph, pw) } else { (pw, ph) };
+                        ar = dw as f32 / dh as f32;
+                    }
+                }
+            }
+        } else if let Some((px, baked_rot)) = self.full_for(item) {
+            let (pw, ph) = px.size();
+            if pw > 0 && ph > 0 {
+                let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
+                let (dw, dh) = if rot_delta % 180 == 90 { (ph, pw) } else { (pw, ph) };
+                ar = dw as f32 / dh as f32;
             }
         }
         let ar = if ar.is_finite() && ar > 0.1 {
@@ -1352,26 +1453,40 @@ impl AppState {
                 sections.push(TimelineSectionData {
                     key: bucket_key,
                     label: bucket_date,
-                    locations_summary: None,
+                    location_pills: Vec::new(),
+                    extra_locations_count: 0,
+                    split_locations_count: None,
                     is_location_subdivider: false,
                     indices,
                 });
                 continue;
             }
 
-            // Collect distinct non-empty location labels across EVERY item in the day.
-            let mut distinct_locs: Vec<String> = Vec::new();
+            // Collect location observations across every item in the day and cluster by metro radius.
+            let mut loc_entries: Vec<(String, Option<(f64, f64)>)> = Vec::new();
+            let mut distinct_clusters: Vec<(String, Option<(f64, f64)>)> = Vec::new();
             for &vis_pos in &indices {
                 let it = &self.all_items[self.visible_indices[vis_pos]];
                 if let Some(loc) = it.location_label.as_deref().map(str::trim) {
-                    if !loc.is_empty() && !distinct_locs.iter().any(|l| l.eq_ignore_ascii_case(loc)) {
-                        distinct_locs.push(loc.to_string());
+                    if !loc.is_empty() {
+                        let gps = match (it.gps_lat, it.gps_lon) {
+                            (Some(lat), Some(lon)) => Some((lat, lon)),
+                            _ => None,
+                        };
+                        loc_entries.push((loc.to_string(), gps));
+                        if !distinct_clusters
+                            .iter()
+                            .any(|(lbl, cg)| same_location_cluster(lbl, *cg, loc, gps))
+                        {
+                            distinct_clusters.push((loc.to_string(), gps));
+                        }
                     }
                 }
             }
-            let day_summary = format_day_locations(&distinct_locs);
+            let (day_pills, day_extra) = cluster_day_locations(&loc_entries);
+            let total_clusters = distinct_clusters.len();
 
-            if split_days && distinct_locs.len() >= 2 {
+            if split_days && total_clusters >= 2 {
                 let mut runs: Vec<(Option<String>, Vec<usize>)> = Vec::new();
                 let mut active_loc: Option<String> = None;
                 let mut active_gps: Option<(f64, f64)> = None;
@@ -1426,7 +1541,9 @@ impl AppState {
                             sections.push(TimelineSectionData {
                                 key: format!("{bucket_key}#0"),
                                 label: bucket_date.clone(),
-                                locations_summary: day_summary.clone(),
+                                location_pills: run_loc.into_iter().collect(),
+                                extra_locations_count: 0,
+                                split_locations_count: Some(total_clusters),
                                 is_location_subdivider: false,
                                 indices: run_indices,
                             });
@@ -1434,7 +1551,9 @@ impl AppState {
                             sections.push(TimelineSectionData {
                                 key: format!("{bucket_key}#{ri}"),
                                 label: run_loc.unwrap_or_else(|| "Other location".to_string()),
-                                locations_summary: None,
+                                location_pills: Vec::new(),
+                                extra_locations_count: 0,
+                                split_locations_count: None,
                                 is_location_subdivider: true,
                                 indices: run_indices,
                             });
@@ -1447,7 +1566,9 @@ impl AppState {
             sections.push(TimelineSectionData {
                 key: bucket_key,
                 label: bucket_date,
-                locations_summary: day_summary,
+                location_pills: day_pills,
+                extra_locations_count: day_extra,
+                split_locations_count: None,
                 is_location_subdivider: false,
                 indices,
             });
@@ -1481,7 +1602,7 @@ impl AppState {
     pub fn thumb_for(&self, item: &MediaItem) -> Option<(&Pixels, u16)> {
         self.thumb_pixels
             .get(&item.media_key)
-            .map(|(rot, px)| (px, *rot))
+            .map(|(rot, _, px)| (px, *rot))
     }
 
     /// Returns `(pixels, baked_rotation_deg)` for full-res frame, falling back immediately to thumb.
@@ -1500,14 +1621,32 @@ impl AppState {
     }
 
     fn insert_thumb_pixels(&mut self, key: MediaKey, rot: u16, px: Pixels) {
+        let (w, h) = px.size();
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         if let Some(pos) = self.thumb_lru.iter().position(|k| k == &key) {
             self.thumb_lru.remove(pos);
         }
-        self.thumb_lru.push_back(key.clone());
-        self.thumb_pixels.insert(key, (rot, px));
-        while self.thumb_lru.len() > THUMB_LRU_CAP {
-            if let Some(oldest) = self.thumb_lru.pop_front() {
-                self.thumb_pixels.remove(&oldest);
+        if let Some((_, old_bytes, _)) = self.thumb_pixels.insert(key.clone(), (rot, bytes, px)) {
+            self.thumb_pixels_bytes = self.thumb_pixels_bytes.saturating_sub(old_bytes);
+        }
+        self.thumb_pixels_bytes = self.thumb_pixels_bytes.saturating_add(bytes);
+        self.thumb_lru.push_back(key);
+
+        let mut attempts = 0;
+        while (self.thumb_pixels_bytes > THUMB_LRU_MAX_BYTES
+            || self.thumb_lru.len() > THUMB_LRU_MAX_ITEMS)
+            && attempts < self.thumb_lru.len()
+        {
+            let Some(oldest) = self.thumb_lru.pop_front() else {
+                break;
+            };
+            if self.visible_thumb_keys.contains(&oldest) {
+                self.thumb_lru.push_back(oldest);
+                attempts += 1;
+                continue;
+            }
+            if let Some((_, old_bytes, _)) = self.thumb_pixels.remove(&oldest) {
+                self.thumb_pixels_bytes = self.thumb_pixels_bytes.saturating_sub(old_bytes);
             }
         }
     }
@@ -1638,6 +1777,24 @@ impl AppState {
         pos.saturating_sub(1).min(ys.len() - 1)
     }
 
+    /// Update the live scrubber-thumb offset directly without triggering a full view rebuild.
+    pub fn sync_scrubber_thumb_live(&self) {
+        let rail_h = self.scrubber_rail_h.max(200.0);
+        let total_h = self
+            .scrubber_cache
+            .total_h
+            .max(self.gallery_total_height())
+            .max(1.0);
+        let max_scroll = (total_h - self.gallery_viewport_h).max(0.0);
+        let scroll_frac = if max_scroll > 0.5 {
+            (self.gallery_scroll_y / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_y = (scroll_frac * (rail_h - 4.0).max(0.0)).clamp(0.0, (rail_h - 4.0).max(0.0));
+        self.scrubber_thumb_offset.set([0.0, thumb_y]);
+    }
+
     /// Recompute `section_ys`, 72-bin activity histogram, and adaptive date tick labels once per
     /// layout/filter/resize change so pointer hover and drag stay instantaneous.
     pub fn rebuild_scrubber_cache(&mut self) {
@@ -1651,6 +1808,7 @@ impl AppState {
                 span_days: 0,
                 total_h: 0.0,
             };
+            self.sync_scrubber_thumb_live();
             return;
         }
 
@@ -1792,6 +1950,7 @@ impl AppState {
             span_days,
             total_h,
         };
+        self.sync_scrubber_thumb_live();
     }
 
     /// Adaptive Immich / Google-Photos-style timeline ticks positioned proportionally along the rail.
@@ -1826,29 +1985,56 @@ impl AppState {
         self.request_thumbnails_for_viewport();
     }
 
-    /// Build the prioritized missing-thumbnail list for the current viewport (+2 ahead, +1 behind).
-    pub fn build_viewport_thumb_requests(&self) -> Vec<(MediaKey, PathBuf, MediaType)> {
+    /// Build the prioritized missing-thumbnail list for the current viewport (+1.0 ahead, +0.5 behind)
+    /// while pinning on-screen keys in `visible_thumb_keys` so LRU eviction never drops visible tiles.
+    pub fn build_viewport_thumb_requests(&mut self) -> Vec<(MediaKey, PathBuf, MediaType)> {
+        self.visible_thumb_keys.clear();
         if self.visible_indices.is_empty() {
             return Vec::new();
         }
         let view_top = self.gallery_scroll_y.max(0.0);
         let view_h = self.gallery_viewport_h.max(400.0);
         let view_bot = view_top + view_h;
-        let ahead_bot = view_bot + view_h * 2.0;
-        let behind_top = (view_top - view_h).max(0.0);
+        let pin_top = (view_top - view_h * 0.5).max(0.0);
+        let pin_bot = view_bot + view_h * 0.5;
+        let ahead_bot = view_bot + view_h;
+        let behind_top = pin_top;
 
         let mut visible_req = Vec::new();
         let mut ahead_req = Vec::new();
         let mut behind_req = Vec::new();
 
-        let push_if_missing = |vis_idx: usize, bucket: &mut Vec<(MediaKey, PathBuf, MediaType)>| {
-            if let Some(it) = self.item_at_visible(vis_idx) {
-                if !self.thumb_pixels.contains_key(&it.media_key) {
-                    bucket.push((
-                        it.media_key.clone(),
-                        it.last_known_path.clone(),
-                        it.media_type,
-                    ));
+        let visit = |vis_idx: usize,
+                     y0: f32,
+                     y1: f32,
+                     all_items: &[MediaItem],
+                     visible_indices: &[usize],
+                     thumb_pixels: &HashMap<MediaKey, (u16, usize, Pixels)>,
+                     visible_thumb_keys: &mut HashSet<MediaKey>,
+                     visible_req: &mut Vec<(MediaKey, PathBuf, MediaType)>,
+                     ahead_req: &mut Vec<(MediaKey, PathBuf, MediaType)>,
+                     behind_req: &mut Vec<(MediaKey, PathBuf, MediaType)>| {
+            let Some(&all_idx) = visible_indices.get(vis_idx) else {
+                return;
+            };
+            let Some(it) = all_items.get(all_idx) else {
+                return;
+            };
+            if y1 >= pin_top && y0 <= pin_bot {
+                visible_thumb_keys.insert(it.media_key.clone());
+            }
+            if !thumb_pixels.contains_key(&it.media_key) {
+                let entry = (
+                    it.media_key.clone(),
+                    it.last_known_path.clone(),
+                    it.media_type,
+                );
+                if y1 >= view_top && y0 <= view_bot {
+                    visible_req.push(entry);
+                } else if y0 > view_bot {
+                    ahead_req.push(entry);
+                } else {
+                    behind_req.push(entry);
                 }
             }
         };
@@ -1862,19 +2048,24 @@ impl AppState {
                         continue;
                     }
                     for &(vis_idx, _) in items {
-                        if y1 >= view_top && y0 <= view_bot {
-                            push_if_missing(vis_idx, &mut visible_req);
-                        } else if y0 > view_bot {
-                            push_if_missing(vis_idx, &mut ahead_req);
-                        } else {
-                            push_if_missing(vis_idx, &mut behind_req);
-                        }
+                        visit(
+                            vis_idx,
+                            y0,
+                            y1,
+                            &self.all_items,
+                            &self.visible_indices,
+                            &self.thumb_pixels,
+                            &mut self.visible_thumb_keys,
+                            &mut visible_req,
+                            &mut ahead_req,
+                            &mut behind_req,
+                        );
                     }
                 }
             }
             visible_req.extend(ahead_req);
             visible_req.extend(behind_req);
-            visible_req.truncate(160);
+            visible_req.truncate(96);
             return visible_req;
         }
 
@@ -1894,13 +2085,18 @@ impl AppState {
                 let start = r * cols;
                 let end = (start + cols).min(total);
                 for vis_idx in start..end {
-                    if y1 >= view_top && y0 <= view_bot {
-                        push_if_missing(vis_idx, &mut visible_req);
-                    } else if y0 > view_bot {
-                        push_if_missing(vis_idx, &mut ahead_req);
-                    } else {
-                        push_if_missing(vis_idx, &mut behind_req);
-                    }
+                    visit(
+                        vis_idx,
+                        y0,
+                        y1,
+                        &self.all_items,
+                        &self.visible_indices,
+                        &self.thumb_pixels,
+                        &mut self.visible_thumb_keys,
+                        &mut visible_req,
+                        &mut ahead_req,
+                        &mut behind_req,
+                    );
                 }
             }
         } else {
@@ -1919,13 +2115,18 @@ impl AppState {
                         let start = r * cols;
                         let end = (start + cols).min(sec.indices.len());
                         for &vis_idx in &sec.indices[start..end] {
-                            if ry1 >= view_top && ry0 <= view_bot {
-                                push_if_missing(vis_idx, &mut visible_req);
-                            } else if ry0 > view_bot {
-                                push_if_missing(vis_idx, &mut ahead_req);
-                            } else {
-                                push_if_missing(vis_idx, &mut behind_req);
-                            }
+                            visit(
+                                vis_idx,
+                                ry0,
+                                ry1,
+                                &self.all_items,
+                                &self.visible_indices,
+                                &self.thumb_pixels,
+                                &mut self.visible_thumb_keys,
+                                &mut visible_req,
+                                &mut ahead_req,
+                                &mut behind_req,
+                            );
                         }
                     }
                 }
@@ -1935,7 +2136,7 @@ impl AppState {
 
         visible_req.extend(ahead_req);
         visible_req.extend(behind_req);
-        visible_req.truncate(160);
+        visible_req.truncate(96);
         visible_req
     }
 
@@ -1947,7 +2148,7 @@ impl AppState {
         (h.finish(), items.len())
     }
 
-    /// Request thumbnails for the currently scrolled viewport first, then 2 screens ahead, 1 behind,
+    /// Request thumbnails for the currently scrolled viewport first, then 1 screen ahead, 0.5 behind,
     /// deduplicating identical consecutive requests.
     pub fn request_thumbnails_for_viewport(&mut self) {
         let items = self.build_viewport_thumb_requests();
@@ -1971,8 +2172,10 @@ impl AppState {
         let hi = hi.min(self.visible_indices.len());
         let lo = lo.min(hi);
         let mut items = Vec::new();
+        let mut pinned = HashSet::new();
         for vis_idx in lo..hi {
             if let Some(it) = self.item_at_visible(vis_idx) {
+                pinned.insert(it.media_key.clone());
                 if !self.thumb_pixels.contains_key(&it.media_key) {
                     items.push((
                         it.media_key.clone(),
@@ -1982,6 +2185,7 @@ impl AppState {
                 }
             }
         }
+        self.visible_thumb_keys = pinned;
         if items.is_empty() {
             return;
         }

@@ -27,7 +27,7 @@ use crate::decode::{DISPLAY_MAX_EDGE, decode_image_scaled};
 use crate::ingest::{DiscoveredFile, compute_media_key, scan_folder};
 use crate::logging::global_log_handle;
 use crate::metadata::build_media_item;
-use crate::metadata::geocode::{ReverseGeocoder, needs_location_upgrade};
+use crate::metadata::geocode::{GEOCODER_VERSION, ReverseGeocoder, needs_location_upgrade};
 use crate::model::{
     AppSettings, CullingField, CullingMutation, DecodedImage, ExportRequest, ExportSummary,
     MediaItem, MediaKey, MediaType, WindowState,
@@ -269,7 +269,8 @@ impl CoreEngine {
             .name("lumen-video".to_string())
             .spawn(move || {
                 lower_thread_priority();
-                let audio = AudioSink::try_new(initial_muted);
+                let mut audio: Option<AudioSink> = None;
+                let mut audio_muted = initial_muted;
                 let mut active: Option<(MediaKey, VideoDecoder, bool)> = None;
                 let mut last_pts_ms: u64 = 0;
                 let mut play_wall_origin: Option<Instant> = None;
@@ -345,12 +346,13 @@ impl CoreEngine {
                                 total_frame_ms = 0;
                                 out_dims = (0, 0);
                                 used_vaapi = false;
-                                audio.clear();
+                                let sink = audio.get_or_insert_with(|| AudioSink::try_new(audio_muted));
+                                sink.clear();
                                 play_wall_origin = None;
                                 match VideoDecoder::open_for_playback(
                                     &path,
-                                    audio.sample_rate(),
-                                    audio.channels(),
+                                    sink.sample_rate(),
+                                    sink.channels(),
                                 ) {
                                     Ok(mut dec) => {
                                         let duration_ms = dec.duration_ms();
@@ -370,7 +372,7 @@ impl CoreEngine {
                                         } else {
                                             last_pts_ms = 0;
                                         }
-                                        audio.set_playing(autoplay);
+                                        sink.set_playing(autoplay);
                                         if autoplay {
                                             play_wall_origin = Some(Instant::now());
                                             play_pts_origin_ms = last_pts_ms;
@@ -379,7 +381,7 @@ impl CoreEngine {
                                     }
                                     Err(e) => {
                                         active = None;
-                                        audio.set_playing(false);
+                                        sink.set_playing(false);
                                         vid_emit(CoreEvent::Error(format!(
                                             "Failed to open video {}: {e}",
                                             path.display()
@@ -403,7 +405,9 @@ impl CoreEngine {
                                         total_frame_ms = 0;
                                     }
                                     *is_playing = p;
-                                    audio.set_playing(p);
+                                    if let Some(ref sink) = audio {
+                                        sink.set_playing(p);
+                                    }
                                     if p {
                                         play_wall_origin = Some(Instant::now());
                                         play_pts_origin_ms = last_pts_ms;
@@ -416,7 +420,10 @@ impl CoreEngine {
                                 latest_seek = Some((target_ms, throttle));
                             }
                             VideoMsg::SetMuted(m) => {
-                                audio.set_muted(m);
+                                audio_muted = m;
+                                if let Some(ref sink) = audio {
+                                    sink.set_muted(m);
+                                }
                             }
                             VideoMsg::Close => {
                                 log_playback_summary(
@@ -434,8 +441,10 @@ impl CoreEngine {
                                 used_vaapi = false;
                                 active = None;
                                 play_wall_origin = None;
-                                audio.set_playing(false);
-                                audio.clear();
+                                if let Some(sink) = audio.take() {
+                                    sink.set_playing(false);
+                                    sink.clear();
+                                }
                                 trim_heap_memory();
                             }
                             VideoMsg::Shutdown => {
@@ -445,14 +454,18 @@ impl CoreEngine {
                         }
                     }
                     if should_exit {
-                        audio.set_playing(false);
-                        audio.clear();
+                        if let Some(sink) = audio.take() {
+                            sink.set_playing(false);
+                            sink.clear();
+                        }
                         break;
                     }
 
                     if let Some((target_ms, throttle)) = latest_seek {
                         if let Some((ref key, ref mut dec, is_playing)) = active {
-                            audio.clear();
+                            if let Some(ref sink) = audio {
+                                sink.clear();
+                            }
                             if let Ok(Some(frame)) = dec.seek_keyframe(target_ms, throttle) {
                                 last_pts_ms = frame.pts_ms;
                                 out_dims = (frame.image.width, frame.image.height);
@@ -484,7 +497,7 @@ impl CoreEngine {
                                 None
                             };
                             let step_start = Instant::now();
-                            match dec.next_frame_paced(drop_before, 6, Some(&audio)) {
+                            match dec.next_frame_paced(drop_before, 6, audio.as_ref()) {
                                 Ok(Some((frame, dropped))) => {
                                     total_frame_ms =
                                         total_frame_ms.saturating_add(step_start.elapsed().as_millis() as u64);
@@ -514,8 +527,10 @@ impl CoreEngine {
                                     total_frame_ms = 0;
                                     *is_playing = false;
                                     play_wall_origin = None;
-                                    audio.set_playing(false);
-                                    audio.clear();
+                                    if let Some(ref sink) = audio {
+                                        sink.set_playing(false);
+                                        sink.clear();
+                                    }
                                     if let Some(frame) =
                                         dec.seek_keyframe(0, false).ok().flatten()
                                     {
@@ -698,28 +713,67 @@ impl CoreEngine {
                             let mut cached_items =
                                 store.list_items_under_folder(&path).unwrap_or_default();
 
-                            // Upgrade legacy `"City, XX"` labels to full country names in-memory + DB.
+                            // Upgrade legacy `"City, XX"` labels and run one-shot GEOCODER_VERSION
+                            // migration (UTF-8 umlauts + metro clustering) in-memory + SQLite.
+                            let migrate_all_locs = store.geocoder_version() < GEOCODER_VERSION;
                             let mut loc_upgrades: Vec<(MediaKey, String)> = Vec::new();
+                            let mut migrated_keys: HashSet<MediaKey> = HashSet::new();
                             for it in &mut cached_items {
-                                let needs_upg = it
-                                    .location_label
-                                    .as_deref()
-                                    .map(needs_location_upgrade)
-                                    .unwrap_or(false);
+                                let needs_upg = migrate_all_locs
+                                    || it
+                                        .location_label
+                                        .as_deref()
+                                        .map(needs_location_upgrade)
+                                        .unwrap_or(false);
                                 if needs_upg {
                                     if let (Some(lat), Some(lon)) = (it.gps_lat, it.gps_lon) {
                                         if let Some(new_lbl) =
                                             ReverseGeocoder::global().lookup(lat, lon)
                                         {
-                                            it.location_label = Some(new_lbl.clone());
-                                            loc_upgrades.push((it.media_key.clone(), new_lbl));
+                                            if it.location_label.as_deref()
+                                                != Some(new_lbl.as_str())
+                                            {
+                                                it.location_label = Some(new_lbl.clone());
+                                                loc_upgrades
+                                                    .push((it.media_key.clone(), new_lbl));
+                                            }
+                                            if migrate_all_locs {
+                                                migrated_keys.insert(it.media_key.clone());
+                                            }
                                         }
                                     }
                                 }
                                 cached_by_path.insert(it.last_known_path.clone(), it.clone());
                             }
-                            if !loc_upgrades.is_empty() {
-                                let _ = store.update_location_labels_batch(&loc_upgrades);
+                            let mut gps_list_ok = true;
+                            if migrate_all_locs {
+                                match store.list_all_gps_keys() {
+                                    Ok(gps_rows) => {
+                                        for (key, lat, lon, old_lbl) in gps_rows {
+                                            if migrated_keys.contains(&key) {
+                                                continue;
+                                            }
+                                            if let Some(new_lbl) =
+                                                ReverseGeocoder::global().lookup(lat, lon)
+                                            {
+                                                if old_lbl.as_deref() != Some(new_lbl.as_str()) {
+                                                    loc_upgrades.push((key, new_lbl));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        gps_list_ok = false;
+                                    }
+                                }
+                            }
+                            let batch_ok = if !loc_upgrades.is_empty() {
+                                store.update_location_labels_batch(&loc_upgrades).is_ok()
+                            } else {
+                                true
+                            };
+                            if migrate_all_locs && gps_list_ok && batch_ok {
+                                let _ = store.set_geocoder_version(GEOCODER_VERSION);
                             }
 
                             if !cached_items.is_empty() {
@@ -868,13 +922,11 @@ impl CoreEngine {
                             let _ = store.upsert_folder(&path, include_subfolders);
                         }
                         CoreCommand::RequestThumbnails { items } => {
-                            const MAX_QUEUED_THUMBS: usize = 240;
                             let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
-                            // Collect existing queued jobs instead of blindly cancelling them mid-scroll.
-                            let mut prev_cached: Vec<DecodeJob> =
-                                q.cached_thumbs.drain(..).collect();
-                            let mut prev_uncached: Vec<DecodeJob> =
-                                q.uncached_thumbs.drain(..).collect();
+                            // Drop stale queued jobs from skipped scroll positions immediately while
+                            // leaving actively executing worker jobs untouched in `in_flight_thumbs`.
+                            let prev_cached: Vec<DecodeJob> = q.cached_thumbs.drain(..).collect();
+                            let prev_uncached: Vec<DecodeJob> = q.uncached_thumbs.drain(..).collect();
                             let mut prev_keys: HashSet<MediaKey> = HashSet::with_capacity(
                                 prev_cached.len() + prev_uncached.len(),
                             );
@@ -882,7 +934,7 @@ impl CoreEngine {
                                 prev_keys.insert(j.key.clone());
                             }
 
-                            let mut placed: HashSet<MediaKey> = HashSet::new();
+                            let mut placed: HashSet<MediaKey> = HashSet::with_capacity(items.len());
                             let mut new_cached: VecDeque<DecodeJob> = VecDeque::new();
                             let mut new_uncached: VecDeque<DecodeJob> = VecDeque::new();
 
@@ -910,27 +962,9 @@ impl CoreEngine {
                                 }
                             }
 
-                            // Keep previously queued items behind the new viewport window up to soft cap.
-                            for job in prev_cached.drain(..) {
-                                if new_cached.len() + new_uncached.len() >= MAX_QUEUED_THUMBS {
-                                    if !placed.contains(&job.key) {
-                                        q.in_flight_thumbs.remove(&job.key);
-                                    }
-                                    continue;
-                                }
-                                if placed.insert(job.key.clone()) {
-                                    new_cached.push_back(job);
-                                }
-                            }
-                            for job in prev_uncached.drain(..) {
-                                if new_cached.len() + new_uncached.len() >= MAX_QUEUED_THUMBS {
-                                    if !placed.contains(&job.key) {
-                                        q.in_flight_thumbs.remove(&job.key);
-                                    }
-                                    continue;
-                                }
-                                if placed.insert(job.key.clone()) {
-                                    new_uncached.push_back(job);
+                            for old_key in prev_keys {
+                                if !placed.contains(&old_key) {
+                                    q.in_flight_thumbs.remove(&old_key);
                                 }
                             }
 

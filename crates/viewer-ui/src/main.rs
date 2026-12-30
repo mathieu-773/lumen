@@ -75,6 +75,34 @@ const SCENES: &[SceneEntry] = &[
         s.view_mode = ViewMode::Gallery;
         s.modal = Modal::QuickPreview;
     }),
+    ("quick-preview-portrait", |s| {
+        s.load_demo_dataset();
+        let mut it = s.all_items[0].clone();
+        let key = viewer_core::model::MediaKey("2048_demo_portrait_exif6".into());
+        it.media_key = key.clone();
+        it.last_known_path = std::path::PathBuf::from("/home/user/Trips/2026-10/DSC_8437.JPG");
+        it.media_type = viewer_core::model::MediaType::Image;
+        it.width = Some(6000);
+        it.height = Some(4000);
+        it.exif_summary.format_badge = Some("JPG".into());
+        it.exif_summary.exif_orientation = Some(6);
+        it.rotation_deg = 0;
+        it.camera_make = Some("NIKON CORPORATION".into());
+        it.camera_model = Some("NIKON D5300".into());
+        it.location_label = Some("Zürich, Switzerland".into());
+        let px = rune::Pixels::from_rgba(
+            400,
+            600,
+            crate::scenes::render_procedural_landscape(400, 600, [28, 56, 98], [238, 198, 148], 77),
+        );
+        s.all_items.insert(0, it);
+        s.rebuild_key_index();
+        s.insert_full_pixels(key, 0, true, px);
+        s.rebuild_visible_and_sections();
+        s.active_index = 0;
+        s.view_mode = ViewMode::Gallery;
+        s.modal = Modal::QuickPreview;
+    }),
     ("pillarbox", |s| {
         s.load_demo_dataset();
         s.active_index = 0; // 4:3 Xiaomi 15 Chongqing HEIC
@@ -205,7 +233,11 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         }
         if let rune::PlayerState::Failed(msg) = state {
             if s.video_last_failed.as_deref() != Some(msg.as_str()) {
-                tracing::warn!(error = %msg, "rune video player failed");
+                let path_str = s
+                    .current_item()
+                    .map(|it| it.last_known_path.display().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                tracing::warn!(path = %path_str, error = %msg, "rune video player failed");
                 s.video_last_failed = Some(msg.clone());
                 s.show_toast(format!("Video error: {msg}"), 3.5);
                 changed = true;

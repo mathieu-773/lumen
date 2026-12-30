@@ -150,6 +150,7 @@ fn build_filmstrip(s: &AppState) -> El {
                         s.pending_filmstrip_instant = false;
                         s.last_filmstrip_thumb_sig = None;
                         s.request_filmstrip_thumbnails();
+                        tx.live_only();
                         return;
                     }
                     let view_h = pos.viewport[1].max(600.0);
@@ -159,6 +160,7 @@ fn build_filmstrip(s: &AppState) -> El {
                         + 8)
                         .min(s.visible_indices.len());
                     s.request_filmstrip_thumbnails_range(first, last);
+                    tx.live_only();
                 })
                 .child(
                     col().key("filmstrip-rows")
@@ -355,9 +357,15 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                     .h_full()
                     .pixels_fit(px, SurfaceFit::Fit)
                     .scale(scale)
-                    .scale_motion(rune::Anim::INSTANT)
+                    .scale_motion(rune::Anim::new(rune::Curve::tween(
+                        0.14,
+                        rune::Easing::EASE_OUT,
+                    )))
                     .offset(pan_x, pan_y)
-                    .offset_motion(rune::Anim::INSTANT);
+                    .offset_motion(rune::Anim::new(rune::Curve::tween(
+                        0.18,
+                        rune::Easing::EASE_OUT,
+                    )));
                 let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
                 if rot_delta != 0 {
                     m = m.rotate((rot_delta as f32).to_radians());
@@ -377,6 +385,14 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
         }
     };
 
+    let canvas_cursor = if s.zoom.dragging {
+        Cursor::Grabbing
+    } else if scale > 1.01 {
+        Cursor::Grab
+    } else {
+        Cursor::Default
+    };
+
     // Asymmetric focus styling: intentionally ZERO focus border on the center image canvas.
     let mut viewport = el()
         .key("viewer-canvas")
@@ -384,12 +400,19 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
         .h_full()
         .min_h(0.0)
         .clip_soft(0.0)
+        .cursor(canvas_cursor)
         .fill(theme::bg_canvas())
-        .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+        .on_layout_bounds_tx(|s: &mut AppState, rect, _bounds, tx: &mut Tx| {
             if rect[2] > 100.0 && rect[3] > 100.0 {
-                s.zoom.canvas_w = rect[2];
-                s.zoom.canvas_h = rect[3];
+                if (s.zoom.canvas_w - rect[2]).abs() > 1.0
+                    || (s.zoom.canvas_h - rect[3]).abs() > 1.0
+                {
+                    s.zoom.canvas_w = rect[2];
+                    s.zoom.canvas_h = rect[3];
+                    return;
+                }
             }
+            tx.live_only();
         })
         .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut Tx| {
             s.zoom.pointer_in_canvas = hovered;
@@ -415,7 +438,9 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
             }
             s.zoom.zoom_by_wheel(ev.dy, ev.precise, ev.x, ev.y);
             s.request_full_res_1to1_if_zoomed();
-            tx.instant();
+            if ev.precise {
+                tx.instant();
+            }
             true
         })
         .on_pointer_move_local(|s: &mut AppState, ev: rune::PointerEvent, tx: &mut Tx| {
@@ -432,20 +457,31 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                 }
             }
         })
-        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| {
-            if drag.phase == Phase::Down {
+        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
+            Phase::Down => {
                 s.clear_keyboard_focus();
                 if drag.clicks >= 2 {
                     s.zoom.reset();
-                    tx.instant();
                     return;
                 }
                 drag.data_xy = [s.zoom.pan_x, s.zoom.pan_y];
-            } else if drag.phase == Phase::Move && s.zoom.scale > 1.01 {
-                s.zoom.pan_x = drag.data_xy[0] + drag.dx;
-                s.zoom.pan_y = drag.data_xy[1] + drag.dy;
-                s.zoom.clamp_pan();
-                tx.instant();
+                if s.zoom.scale > 1.01 {
+                    s.zoom.note_drag_start(drag.x, drag.y);
+                }
+            }
+            Phase::Move => {
+                if s.zoom.scale > 1.01 {
+                    s.zoom.pan_x = drag.data_xy[0] + drag.dx;
+                    s.zoom.pan_y = drag.data_xy[1] + drag.dy;
+                    s.zoom.clamp_pan();
+                    s.zoom.note_drag_move(drag.x, drag.y);
+                    tx.instant();
+                }
+            }
+            Phase::Up => {
+                if !s.zoom.finish_drag_with_coast() {
+                    tx.instant();
+                }
             }
         })
         .child(media_inner);
@@ -649,9 +685,11 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
                         .grow(1.0)
                         .h(24.0)
                         .cursor(Cursor::Pointer)
-                        .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+                        .on_layout_bounds_tx(|s: &mut AppState, rect, _bounds, tx: &mut Tx| {
                             if rect[2] > 40.0 && (s.video_scrub_track_w - rect[2]).abs() > 1.0 {
                                 s.video_scrub_track_w = rect[2];
+                            } else {
+                                tx.live_only();
                             }
                         })
                         .on_drag(|s: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
@@ -785,7 +823,7 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         .child(el().grow(1.0))
         .child(
             text(s.filter.summary_label())
-                .font(theme::micro_style())
+                .font(theme::small_style())
                 .color(theme::text_muted())
                 .truncate()
                 .shrink(),
@@ -818,7 +856,7 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                             .items_start()
                             .child(
                                 text(item.file_name().to_string())
-                                    .font(theme::body_medium_style())
+                                    .font(theme::inspector_primary_style())
                                     .color(theme::text_primary())
                                     .grow(1.0)
                                     .shrink()
@@ -832,7 +870,7 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                                     .fill(theme::bg_elevated())
                                     .child(
                                         text(item.format_badge())
-                                            .font(theme::micro_style())
+                                            .font(theme::caption_style())
                                             .color(theme::text_secondary()),
                                     ),
                             ),
@@ -856,7 +894,7 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                                 } else {
                                     "Click to copy path".to_string()
                                 })
-                                .font(theme::micro_style())
+                                .font(theme::small_style())
                                 .color(if copied {
                                     theme::success_green()
                                 } else {
@@ -869,7 +907,7 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         .child(kv_row("Dimensions", dims_label, false))
         .child(kv_row("File size", size_label, false));
 
-    // Fixed-slot Time & Location block (never jumps when missing metadata!)
+    // Fixed-slot Time and Location sections (separated by hairline; never jumps when missing metadata)
     let secondary_time = match (dual.fallback_source.as_deref(), dual.home_line.as_deref()) {
         (Some(fb), _) => (fb.to_string(), theme::warn_amber()),
         (None, Some(home)) => (format!("Home: {home}"), theme::text_muted()),
@@ -880,51 +918,45 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         _ => ("No location".to_string(), theme::text_muted()),
     };
 
-    let time_loc_sec = col()
-        .gap(14.0)
+    let time_sec = row()
+        .gap(8.0)
+        .items_start()
+        .child(el().pt(2.0).child(icons::svg(
+            &icons::CALENDAR,
+            13.5,
+            theme::text_muted(),
+        )))
         .child(
-            row()
-                .gap(8.0)
-                .items_start()
-                .child(el().pt(2.0).child(icons::svg(
-                    &icons::CALENDAR,
-                    14.0,
-                    theme::text_muted(),
-                )))
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
                 .child(
-                    col()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            text(dual.local_line)
-                                .font(theme::time_primary_style())
-                                .color(theme::text_primary())
-                                .selectable(true),
-                        )
-                        .child(
-                            text(secondary_time.0)
-                                .font(theme::small_style())
-                                .color(secondary_time.1)
-                                .truncate()
-                                .selectable(true),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .pt(2.0)
-                .gap(8.0)
-                .items_center()
-                .child(icons::svg(&icons::MAP_PIN, 14.0, theme::text_muted()))
+                    text(dual.local_line)
+                        .font(theme::inspector_primary_style())
+                        .color(theme::text_primary())
+                        .selectable(true),
+                )
                 .child(
-                    text(loc_text)
-                        .font(theme::title_style())
-                        .color(loc_color)
-                        .grow(1.0)
+                    text(secondary_time.0)
+                        .font(theme::small_style())
+                        .color(secondary_time.1)
                         .truncate()
                         .selectable(true),
                 ),
+        );
+
+    let loc_sec = row()
+        .gap(8.0)
+        .items_center()
+        .child(icons::svg(&icons::MAP_PIN, 13.5, theme::text_muted()))
+        .child(
+            text(loc_text)
+                .font(theme::inspector_primary_style())
+                .color(loc_color)
+                .grow(1.0)
+                .truncate()
+                .selectable(true),
         );
 
     // Interactive culling controls: Stars + optional Reset on Row 1; Fav + Reject + Rotate on Row 2.
@@ -1185,7 +1217,7 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
             .child(icons::svg(cam_icon, 14.0, theme::text_muted()))
             .child(
                 text(cam_text)
-                    .font(theme::body_medium_style())
+                    .font(theme::inspector_primary_style())
                     .color(cam_col)
                     .grow(1.0)
                     .truncate()
@@ -1304,7 +1336,9 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         .child(hairline())
         .child(file_sec)
         .child(hairline())
-        .child(time_loc_sec)
+        .child(time_sec)
+        .child(hairline())
+        .child(loc_sec)
         .child(hairline())
         .child(culling_sec)
         .child(hairline())

@@ -137,6 +137,7 @@ pub struct VideoDecoder {
     full_range: bool,
     used_vaapi: bool,
     tonemapper: Option<PlToneMapper>,
+    use_shared_tonemapper: bool,
     last_scrub_seek: Option<Instant>,
     audio_stream_index: Option<usize>,
     audio_decoder: Option<ffmpeg::decoder::Audio>,
@@ -164,13 +165,7 @@ impl Drop for VideoDecoder {
 
 impl VideoDecoder {
     pub fn open(path: &Path) -> Result<Self, VideoError> {
-        Self::open_internal(path, VIDEO_PLAYBACK_MAX_EDGE, None, |need_tm| {
-            if need_tm {
-                PlToneMapper::try_new()
-            } else {
-                None
-            }
-        })
+        Self::open_internal(path, VIDEO_PLAYBACK_MAX_EDGE, None, false)
     }
 
     /// Open a video decoder configured for real-time playback with audio decoding/resampling
@@ -184,13 +179,7 @@ impl VideoDecoder {
             path,
             VIDEO_PLAYBACK_MAX_EDGE,
             Some((audio_rate.max(8_000), audio_channels.clamp(1, 2))),
-            |need_tm| {
-                if need_tm {
-                    PlToneMapper::try_new()
-                } else {
-                    None
-                }
-            },
+            false,
         )
     }
 
@@ -198,7 +187,7 @@ impl VideoDecoder {
         path: &Path,
         max_edge: u32,
         audio_cfg: Option<(u32, u16)>,
-        acquire_tm: impl FnOnce(bool) -> Option<PlToneMapper>,
+        use_shared_tonemapper: bool,
     ) -> Result<Self, VideoError> {
         let open_start = Instant::now();
         let _ = ffmpeg::init();
@@ -292,7 +281,11 @@ impl VideoDecoder {
             )
             || base_transfer != BaseTransfer::Sdr;
 
-        let tonemapper = acquire_tm(base_transfer != BaseTransfer::Sdr);
+        let tonemapper = if base_transfer != BaseTransfer::Sdr && !use_shared_tonemapper {
+            PlToneMapper::try_new()
+        } else {
+            None
+        };
 
         // Optional audio decoder + resampler for interactive playback.
         let mut audio_stream_index = None;
@@ -376,6 +369,7 @@ impl VideoDecoder {
             full_range,
             used_vaapi,
             tonemapper,
+            use_shared_tonemapper,
             last_scrub_seek: None,
             audio_stream_index,
             audio_decoder,
@@ -602,7 +596,7 @@ impl VideoDecoder {
 
         let mut final_rgba_opt: Option<Vec<u8>> = None;
         if self.base_transfer != BaseTransfer::Sdr {
-            if let (Some(tm), Some((yuv_fmt, num_planes))) = (self.tonemapper.as_mut(), yuv_opt) {
+            if let Some((yuv_fmt, num_planes)) = yuv_opt {
                 let p0 = cpu_frame.data(0);
                 let s0 = cpu_frame.stride(0);
                 let p1 = cpu_frame.data(1);
@@ -612,22 +606,44 @@ impl VideoDecoder {
                 } else {
                     None
                 };
-                final_rgba_opt = tm.tonemap_yuv(
-                    yuv_fmt,
-                    w,
-                    h,
-                    p0,
-                    s0,
-                    p1,
-                    s1,
-                    p2,
-                    dst_w,
-                    dst_h,
-                    self.rotation_deg,
-                    self.base_transfer,
-                    is_full_range,
-                    self.is_bt2020,
-                );
+                if self.use_shared_tonemapper {
+                    final_rgba_opt = with_shared_tonemapper(|tm| {
+                        tm.tonemap_yuv(
+                            yuv_fmt,
+                            w,
+                            h,
+                            p0,
+                            s0,
+                            p1,
+                            s1,
+                            p2,
+                            dst_w,
+                            dst_h,
+                            self.rotation_deg,
+                            self.base_transfer,
+                            is_full_range,
+                            self.is_bt2020,
+                        )
+                    })
+                    .flatten();
+                } else if let Some(tm) = self.tonemapper.as_mut() {
+                    final_rgba_opt = tm.tonemap_yuv(
+                        yuv_fmt,
+                        w,
+                        h,
+                        p0,
+                        s0,
+                        p1,
+                        s1,
+                        p2,
+                        dst_w,
+                        dst_h,
+                        self.rotation_deg,
+                        self.base_transfer,
+                        is_full_range,
+                        self.is_bt2020,
+                    );
+                }
             }
         }
 
@@ -710,7 +726,14 @@ impl VideoDecoder {
             }
 
             let final_rgba = if self.base_transfer != BaseTransfer::Sdr {
-                if let Some(ref mut tm) = self.tonemapper {
+                if self.use_shared_tonemapper {
+                    with_shared_tonemapper(|tm| {
+                        tm.tonemap_rgba8(&tight, sws_w, sws_h, self.base_transfer, self.is_bt2020)
+                    })
+                    .unwrap_or_else(|| {
+                        tonemap_cpu_fallback(&tight, self.base_transfer, self.is_bt2020)
+                    })
+                } else if let Some(ref mut tm) = self.tonemapper {
                     tm.tonemap_rgba8(&tight, sws_w, sws_h, self.base_transfer, self.is_bt2020)
                 } else {
                     tonemap_cpu_fallback(&tight, self.base_transfer, self.is_bt2020)
@@ -739,48 +762,56 @@ pub fn extract_first_keyframe(path: &Path) -> Result<DecodedImage, VideoError> {
     extract_first_keyframe_scaled(path, VIDEO_PLAYBACK_MAX_EDGE)
 }
 
-fn shared_tonemapper() -> &'static Mutex<(bool, Option<PlToneMapper>)> {
-    static SHARED_TM: OnceLock<Mutex<(bool, Option<PlToneMapper>)>> = OnceLock::new();
-    SHARED_TM.get_or_init(|| Mutex::new((false, None)))
+enum SharedToneMapper {
+    Uninitialized,
+    Ready(PlToneMapper),
+    Unavailable,
+}
+
+fn shared_tonemapper() -> &'static Mutex<SharedToneMapper> {
+    static SHARED_TM: OnceLock<Mutex<SharedToneMapper>> = OnceLock::new();
+    SHARED_TM.get_or_init(|| Mutex::new(SharedToneMapper::Uninitialized))
+}
+
+/// Borrow the process-wide `libplacebo` Vulkan tone-mapper solely for the duration of `f`.
+/// Concurrent HDR thumbnail workers decode FFmpeg frames in parallel and serialize only the
+/// brief tone-map pass, so a second worker never silently downgrades to the naive CPU fallback.
+fn with_shared_tonemapper<R>(f: impl FnOnce(&mut PlToneMapper) -> R) -> Option<R> {
+    let mut guard = shared_tonemapper()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if matches!(*guard, SharedToneMapper::Uninitialized) {
+        *guard = match PlToneMapper::try_new() {
+            Some(tm) => SharedToneMapper::Ready(tm),
+            None => SharedToneMapper::Unavailable,
+        };
+    }
+    match &mut *guard {
+        SharedToneMapper::Ready(tm) => Some(f(tm)),
+        SharedToneMapper::Unavailable | SharedToneMapper::Uninitialized => None,
+    }
 }
 
 /// Drop the cached process-wide `libplacebo` Vulkan tone-mapper so GPU/GTT memory is returned
 /// when idle or on memory-trim requests. It is recreated lazily if another HDR thumbnail is needed.
 pub fn release_cached_tonemapper() {
-    if let Ok(mut guard) = shared_tonemapper().lock() {
-        guard.1 = None;
-        guard.0 = false;
-    }
+    let mut guard = shared_tonemapper()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = SharedToneMapper::Uninitialized;
 }
 
 /// Extract the first keyframe of a video scaled down directly to `max_edge`,
-/// reusing a single process-wide `PlToneMapper` across decode workers to avoid
-/// per-thread Vulkan contexts and duplicate GTT allocations.
+/// sharing a single Mutex-protected `PlToneMapper` across decode workers to avoid
+/// per-thread Vulkan contexts while guaranteeing consistent HDR tone-mapping under concurrency.
 pub fn extract_first_keyframe_scaled(
     path: &Path,
     max_edge: u32,
 ) -> Result<DecodedImage, VideoError> {
-    let mut dec = VideoDecoder::open_internal(path, max_edge, None, |need_tm| {
-        if !need_tm {
-            return None;
-        }
-        let mut guard = shared_tonemapper().lock().ok()?;
-        if !guard.0 {
-            guard.0 = true;
-            guard.1 = PlToneMapper::try_new();
-        }
-        guard.1.take()
-    })?;
-    let res = dec
-        .next_frame()?
+    let mut dec = VideoDecoder::open_internal(path, max_edge, None, true)?;
+    dec.next_frame()?
         .map(|f| f.image)
-        .ok_or_else(|| VideoError::NoFrame(path.display().to_string()));
-    if let Some(tm) = dec.tonemapper.take() {
-        if let Ok(mut guard) = shared_tonemapper().lock() {
-            guard.1 = Some(tm);
-        }
-    }
-    res
+        .ok_or_else(|| VideoError::NoFrame(path.display().to_string()))
 }
 
 /// Probe VA-API hardware decode context via FFmpeg `av_hwdevice_ctx_create`.

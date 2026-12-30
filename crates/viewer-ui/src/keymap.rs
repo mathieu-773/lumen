@@ -452,7 +452,6 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if in_viewer {
         if ev.is_command('0') {
             s.zoom.reset();
-            tx.instant();
             return true;
         }
         if !ctrl_or_cmd && !alt {
@@ -460,13 +459,11 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.zoom
                     .zoom_at(1.25, s.zoom.canvas_w * 0.5, s.zoom.canvas_h * 0.5);
                 s.request_full_res_1to1_if_zoomed();
-                tx.instant();
                 return true;
             }
             if matches!(&ev.key, Key::Text(t) if t == "-") {
                 s.zoom
                     .zoom_at(1.0 / 1.25, s.zoom.canvas_w * 0.5, s.zoom.canvas_h * 0.5);
-                tx.instant();
                 return true;
             }
         }
@@ -516,7 +513,6 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !s.zoom.loupe_active {
             s.zoom.loupe_active = true;
             s.request_full_res_1to1_if_zoomed();
-            tx.instant();
         }
         return true;
     }
@@ -720,11 +716,10 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-pub fn handle_key_up(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub fn handle_key_up(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("z")) {
         if s.zoom.loupe_active {
             s.zoom.loupe_active = false;
-            tx.instant();
             return true;
         }
     }

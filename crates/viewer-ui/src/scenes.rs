@@ -239,7 +239,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(120),
             Some("FUJIFILM"),
             Some("X-T5"),
-            Some("Zuerich, Switzerland"),
+            Some("Zürich, Switzerland"),
             ExifSummary {
                 format_badge: Some("JPG".into()),
                 focal_length_mm: Some(23.0),
@@ -266,7 +266,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             Some(120),
             Some("FUJIFILM"),
             Some("X-T5"),
-            Some("Zuerich, Switzerland"),
+            Some("Zürich, Switzerland"),
             ExifSummary {
                 format_badge: Some("MOV · HLG".into()),
                 duration_ms: Some(28_000),
@@ -363,7 +363,7 @@ pub fn build_demo_dataset() -> DemoDataset {
 
 /// Generate a smooth photographic-style synthetic mountain/skyline scene with a crisp horizon,
 /// glowing sun/moon disc, layered ridges, and subtle vignette so screenshots look like real photos.
-fn render_procedural_landscape(
+pub(crate) fn render_procedural_landscape(
     w: u32,
     h: u32,
     top_rgb: [u8; 3],

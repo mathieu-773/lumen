@@ -138,8 +138,13 @@ pub const FONT_BODY_PX: f32 = 13.0;
 pub const FONT_SMALL_PX: f32 = 11.5;
 pub const FONT_CAPTION_PX: f32 = 10.5;
 
+pub const FONT_INSPECTOR_PRIMARY_PX: f32 = 13.5;
+
 pub const fn title_style() -> TextStyle {
     TextStyle::new(FONT_TITLE_PX, 600.0)
+}
+pub const fn inspector_primary_style() -> TextStyle {
+    TextStyle::new(FONT_INSPECTOR_PRIMARY_PX, 600.0)
 }
 pub const fn body_style() -> TextStyle {
     TextStyle::new(FONT_BODY_PX, 400.0)
@@ -169,9 +174,6 @@ pub const fn folder_path_style() -> TextStyle {
     small_style()
 }
 pub const fn section_style() -> TextStyle {
-    title_style()
-}
-pub const fn time_primary_style() -> TextStyle {
     title_style()
 }
 

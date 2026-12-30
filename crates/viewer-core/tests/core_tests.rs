@@ -239,17 +239,22 @@ fn cities5000_geocoder_coverage_and_latency() {
     assert_eq!(geo.lookup(29.5630, 106.5516).as_deref(), Some("Chongqing, China"));
     assert_eq!(geo.lookup(25.0330, 121.5654).as_deref(), Some("Taipei, Taiwan"));
     assert_eq!(geo.lookup(35.6895, 139.6917).as_deref(), Some("Tokyo, Japan"));
-    assert_eq!(geo.lookup(47.3769, 8.5417).as_deref(), Some("Zuerich, Switzerland"));
+    assert_eq!(geo.lookup(47.3769, 8.5417).as_deref(), Some("Zürich, Switzerland"));
     assert_eq!(geo.lookup(40.7128, -74.0060).as_deref(), Some("New York City, United States"));
 
-    // Population-weighted prominence checks:
+    // Population-weighted metro-anchor prominence checks:
     assert_eq!(geo.lookup(31.2304, 121.4737).as_deref(), Some("Shanghai, China"));
-    assert_eq!(geo.lookup(47.4582, 8.5555).as_deref(), Some("Kloten, Switzerland"));
+    assert_eq!(geo.lookup(31.2400, 121.5010).as_deref(), Some("Shanghai, China")); // Pudong -> Shanghai
+    assert_eq!(geo.lookup(31.1530, 121.3570).as_deref(), Some("Shanghai, China")); // Qibao -> Shanghai
+    assert_eq!(geo.lookup(31.3040, 120.5950).as_deref(), Some("Suzhou, China")); // distant town stays distinct
+    assert_eq!(geo.lookup(47.4582, 8.5555).as_deref(), Some("Zürich, Switzerland")); // Zurich Airport / Kloten
+    assert_eq!(geo.lookup(47.4500, 8.5300).as_deref(), Some("Zürich, Switzerland")); // Rümlang -> Zürich
+    assert_eq!(geo.lookup(47.4988, 8.7237).as_deref(), Some("Winterthur, Switzerland")); // distinct city
     assert_eq!(geo.lookup(46.0207, 7.7491).as_deref(), Some("Zermatt, Switzerland"));
     assert!(viewer_core::metadata::geocode::needs_location_upgrade("Huangpu, CN"));
     assert!(!viewer_core::metadata::geocode::needs_location_upgrade("Shanghai, China"));
 
-    // Verify lookup speed well under 100 µs average (16-neighbor scoring after warm-up).
+    // Verify lookup speed well under 100 µs average (32-neighbor scoring after warm-up).
     let _ = geo.lookup(47.37, 8.54);
     let iters = 1_000;
     let start = Instant::now();
@@ -259,7 +264,11 @@ fn cities5000_geocoder_coverage_and_latency() {
         let _ = geo.lookup(lat, lon);
     }
     let avg_us = start.elapsed().as_micros() as f64 / iters as f64;
-    assert!(avg_us < 100.0, "expected < 100 us lookup, got {avg_us:.2} us");
+    let max_us = if cfg!(debug_assertions) { 250.0 } else { 100.0 };
+    assert!(
+        avg_us < max_us,
+        "expected < {max_us} us lookup, got {avg_us:.2} us"
+    );
 }
 
 #[test]
@@ -767,32 +776,36 @@ fn benchmark_real_test_media() {
 }
 
 #[test]
-fn disk_thumb_cache_v4_purges_legacy_v1_v2_and_v3_dirs() {
+fn disk_thumb_cache_v5_purges_legacy_v1_to_v4_dirs() {
     let tmp = TempDir::new().unwrap();
     let base = tmp.path().join("thumbs");
     let legacy_v1_dir = base.join("ab");
     let legacy_v2_dir = base.join("v2");
     let legacy_v3_dir = base.join("v3");
+    let legacy_v4_dir = base.join("v4");
     let unrelated_dir = base.join("notes");
     fs::create_dir_all(&legacy_v1_dir).unwrap();
     fs::create_dir_all(&legacy_v2_dir).unwrap();
     fs::create_dir_all(&legacy_v3_dir).unwrap();
+    fs::create_dir_all(&legacy_v4_dir).unwrap();
     fs::create_dir_all(&unrelated_dir).unwrap();
     fs::write(legacy_v1_dir.join("old.webp"), b"stale1").unwrap();
     fs::write(legacy_v2_dir.join("old2.webp"), b"stale2").unwrap();
     fs::write(legacy_v3_dir.join("old3.webp"), b"stale3").unwrap();
+    fs::write(legacy_v4_dir.join("old4.webp"), b"stale4").unwrap();
     fs::write(unrelated_dir.join("keep.txt"), b"keep").unwrap();
 
     let cache = DiskThumbCache::new(base.clone(), 16);
     assert!(!legacy_v1_dir.exists(), "legacy v1 2-hex cache dir must be purged");
     assert!(!legacy_v2_dir.exists(), "legacy v2 cache dir must be purged");
     assert!(!legacy_v3_dir.exists(), "legacy v3 cache dir must be purged");
+    assert!(!legacy_v4_dir.exists(), "legacy v4 cache dir must be purged");
     assert!(unrelated_dir.exists(), "unrelated dirs must stay untouched");
 
     let key = MediaKey("42_cdef1234".into());
     cache.put(&key, b"newwebp").unwrap();
     let stored = cache.path_for(&key);
-    assert!(stored.starts_with(base.join("v4")));
+    assert!(stored.starts_with(base.join("v5")));
     assert!(stored.is_file());
     assert_eq!(cache.get(&key).unwrap(), b"newwebp");
     assert!(cache.remove(&key));
@@ -1217,5 +1230,186 @@ fn scan_prunes_deleted_files_from_db_and_preserves_existing() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].last_known_path, img_a);
 }
+
+#[test]
+fn sqlite_geocoder_version_migration_upgrades_legacy_rows() {
+    use viewer_core::engine::{CoreCommand, CoreEngine, CoreEvent};
+    use viewer_core::model::ExifSummary;
+    use viewer_core::paths::LumenPaths;
+
+    let tmp = TempDir::new().unwrap();
+    let media_dir = tmp.path().join("photos");
+    fs::create_dir_all(&media_dir).unwrap();
+    let img_path = media_dir.join("IMG_0001.JPG");
+    fs::write(&img_path, b"fake_jpg_bytes_for_migration").unwrap();
+
+    let paths = LumenPaths::from_root(tmp.path());
+    let (key, sz) = compute_media_key(&img_path).unwrap();
+    {
+        let mut store = LibraryStore::open(paths.db_path()).unwrap();
+        assert_eq!(store.geocoder_version(), 0);
+        let item = MediaItem {
+            media_key: key.clone(),
+            last_known_path: img_path.clone(),
+            file_size: sz,
+            media_type: MediaType::Image,
+            width: Some(4000),
+            height: Some(3000),
+            captured_utc_ms: Some(1_750_000_000_000),
+            timestamp_source: TimestampSource::Exif,
+            tz_offset_min: Some(60),
+            camera_make: None,
+            camera_model: None,
+            exif_summary: ExifSummary::default(),
+            gps_lat: Some(47.4500),
+            gps_lon: Some(8.5300),
+            location_label: Some("Rumlang, Switzerland".into()),
+            rating: 0,
+            is_favorite: false,
+            is_rejected: false,
+            rotation_deg: 0,
+            updated_at_ms: 1_750_000_000_000,
+        };
+        store.upsert_ingested_batch(&[item]).unwrap();
+    }
+
+    let engine = CoreEngine::start(paths.clone(), std::sync::Arc::new(|| {}));
+    engine.send(CoreCommand::OpenFolder {
+        path: media_dir.clone(),
+        include_subfolders: true,
+    });
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let mut cached_label = None;
+    while Instant::now() < deadline {
+        for ev in engine.drain_events() {
+            if let CoreEvent::FolderItemsCached { items, .. } = ev {
+                cached_label = items.first().and_then(|i| i.location_label.clone());
+            }
+        }
+        if cached_label.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(engine);
+
+    assert_eq!(cached_label.as_deref(), Some("Zürich, Switzerland"));
+    let store = LibraryStore::open(paths.db_path()).unwrap();
+    assert_eq!(
+        store.geocoder_version(),
+        viewer_core::metadata::geocode::GEOCODER_VERSION
+    );
+    let stored = store.list_items_under_folder(&media_dir).unwrap();
+    assert_eq!(
+        stored[0].location_label.as_deref(),
+        Some("Zürich, Switzerland")
+    );
+}
+
+#[test]
+fn effective_dimensions_swaps_exif_jpeg_but_not_heic() {
+    use viewer_core::model::ExifSummary;
+
+    let base = MediaItem {
+        media_key: MediaKey("1_abc".into()),
+        last_known_path: PathBuf::from("/tmp/DSC_8437.JPG"),
+        file_size: 100,
+        media_type: MediaType::Image,
+        width: Some(6000),
+        height: Some(4000),
+        captured_utc_ms: None,
+        timestamp_source: TimestampSource::Mtime,
+        tz_offset_min: None,
+        camera_make: None,
+        camera_model: None,
+        exif_summary: ExifSummary {
+            exif_orientation: Some(6),
+            ..Default::default()
+        },
+        gps_lat: None,
+        gps_lon: None,
+        location_label: None,
+        rating: 0,
+        is_favorite: false,
+        is_rejected: false,
+        rotation_deg: 0,
+        updated_at_ms: 0,
+    };
+    assert_eq!(base.effective_dimensions(), Some((4000, 6000)));
+
+    let mut jpg8 = base.clone();
+    jpg8.exif_summary.exif_orientation = Some(8);
+    assert_eq!(jpg8.effective_dimensions(), Some((4000, 6000)));
+
+    let mut jpg6_rot90 = base.clone();
+    jpg6_rot90.rotation_deg = 90;
+    assert_eq!(jpg6_rot90.effective_dimensions(), Some((6000, 4000)));
+
+    // HEIC/HEIF/AVIF already report upright dimensions — must NOT double-swap!
+    for ext in ["IMG_1.HEIC", "IMG_2.heif", "IMG_3.AVIF"] {
+        let mut h = base.clone();
+        h.last_known_path = PathBuf::from(format!("/tmp/{ext}"));
+        h.width = Some(3024);
+        h.height = Some(4032);
+        assert_eq!(h.effective_dimensions(), Some((3024, 4032)), "double-swap for {ext}");
+    }
+}
+
+#[test]
+fn concurrent_hdr_keyframe_extraction_produces_consistent_output() {
+    use viewer_core::video::extract_first_keyframe_scaled;
+
+    let tmp = TempDir::new().unwrap();
+    let mp4_path = tmp.path().join("hdr_hlg_test.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25:duration=0.4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "arib-std-b67",
+            "-colorspace",
+            "bt2020nc",
+            mp4_path.to_str().unwrap(),
+        ])
+        .status();
+    let Ok(status) = st else {
+        eprintln!("ffmpeg CLI not available; skipping concurrent HDR test");
+        return;
+    };
+    if !status.success() {
+        eprintln!("ffmpeg HDR synthesis failed; skipping concurrent HDR test");
+        return;
+    }
+
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let p = mp4_path.clone();
+            std::thread::spawn(move || extract_first_keyframe_scaled(&p, 320).unwrap())
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let first = &results[0];
+    assert!(first.width.max(first.height) <= 320);
+    for (i, img) in results.iter().enumerate().skip(1) {
+        assert_eq!(img.width, first.width, "worker {i} width mismatch");
+        assert_eq!(img.height, first.height, "worker {i} height mismatch");
+        assert_eq!(
+            img.rgba, first.rgba,
+            "worker {i} HDR tone-mapped RGBA diverged from worker 0"
+        );
+    }
+}
+
 
 

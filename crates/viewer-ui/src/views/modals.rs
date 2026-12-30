@@ -291,12 +291,17 @@ pub fn build_modal(s: &AppState) -> Option<El> {
         Modal::CommandPalette => build_command_palette_dialog(s),
     };
 
+    let scrim_pad = if s.modal == Modal::QuickPreview {
+        20.0
+    } else {
+        24.0
+    };
     Some(
         el().key("modal-scrim")
             .w_full()
             .h_full()
-            .px(24.0)
-            .py(24.0)
+            .px(scrim_pad)
+            .py(scrim_pad)
             .absolute(0.0, 0.0)
             .center()
             .fill(theme::bg_scrim())
@@ -378,13 +383,13 @@ fn build_quick_preview_dialog(s: &AppState) -> El {
                     vid
                 }
             } else {
-                qp_fallback_image(s, item)
+                qp_fallback_image(s, item, media_w, media_h)
             }
         } else {
-            qp_fallback_image(s, item)
+            qp_fallback_image(s, item, media_w, media_h)
         }
     } else {
-        qp_fallback_image(s, item)
+        qp_fallback_image(s, item, media_w, media_h)
     };
 
     let header = row()
@@ -609,19 +614,29 @@ fn build_quick_preview_dialog(s: &AppState) -> El {
         .child(footer)
 }
 
-fn qp_fallback_image(s: &AppState, item: &viewer_core::model::MediaItem) -> El {
+fn qp_fallback_image(
+    s: &AppState,
+    item: &viewer_core::model::MediaItem,
+    media_w: f32,
+    media_h: f32,
+) -> El {
     match s.full_for(item) {
         Some((px, baked_rot)) => {
-            let mut m = el()
-                .key("qp-image")
-                .w_full()
-                .h_full()
-                .pixels_fit(px, SurfaceFit::Fit);
             let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
-            if rot_delta != 0 {
-                m = m.rotate((rot_delta as f32).to_radians());
+            let mut m = el().key("qp-image").pixels_fit(px, SurfaceFit::Fit);
+            if rot_delta % 180 == 90 {
+                m = m
+                    .w(media_h)
+                    .h(media_w)
+                    .rotate((rot_delta as f32).to_radians());
+                el().w_full().h_full().center().child(m)
+            } else {
+                m = m.w_full().h_full();
+                if rot_delta != 0 {
+                    m = m.rotate((rot_delta as f32).to_radians());
+                }
+                m
             }
-            m
         }
         None => el()
             .key("qp-loading")

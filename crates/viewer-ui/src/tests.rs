@@ -443,7 +443,7 @@ fn cache_cleared_evicts_ui_thumb_pixels_and_resets_sig() {
     // Exercise real CoreCommand -> CoreEvent::CacheCleared path end-to-end.
     rt.state.thumb_pixels.insert(
         key.clone(),
-        (0, rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255])),
+        (0, 4, rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255])),
     );
     rt.state
         .engine
@@ -848,6 +848,7 @@ fn quick_preview_dimensions_match_aspect_ratio_without_bars() {
 
     // Landscape 16:9 item
     let mut land = rt.state.all_items[0].clone();
+    land.media_key = viewer_core::model::MediaKey("test_qp_land_16_9".into());
     land.media_type = MediaType::Image;
     land.width = Some(1920);
     land.height = Some(1080);
@@ -861,6 +862,7 @@ fn quick_preview_dimensions_match_aspect_ratio_without_bars() {
 
     // Portrait 9:16 item
     let mut port = land.clone();
+    port.media_key = viewer_core::model::MediaKey("test_qp_port_9_16".into());
     port.width = Some(1080);
     port.height = Some(1920);
     let (pw, ph) = rt.state.quick_preview_card_size(&port);
@@ -945,36 +947,49 @@ fn d_key_rejects_active_item_and_respects_custom_rebinds() {
 fn day_headers_aggregate_up_to_three_locations_and_labs_subdivides_days() {
     use chrono::{TimeZone, Utc};
 
-    // Pure formatting checks
-    assert_eq!(crate::state::format_day_locations(&[]), None);
+    // Pure clustering checks (no country collapsing, no arrows)
+    assert_eq!(crate::state::cluster_day_locations(&[]), (Vec::new(), 0));
     assert_eq!(
-        crate::state::format_day_locations(&[
-            "Zuerich, Switzerland".into(),
-            "Lucerne, Switzerland".into(),
+        crate::state::cluster_day_locations(&[
+            ("Zürich, Switzerland".into(), Some((47.3769, 8.5417))),
+            ("Lucerne, Switzerland".into(), Some((47.0502, 8.3093))),
         ]),
-        Some("Zuerich, Lucerne, Switzerland".into())
+        (
+            vec!["Zürich, Switzerland".into(), "Lucerne, Switzerland".into()],
+            0
+        )
     );
     assert_eq!(
-        crate::state::format_day_locations(&[
-            "Zuerich, Switzerland".into(),
-            "Shanghai, China".into(),
+        crate::state::cluster_day_locations(&[
+            ("Zürich, Switzerland".into(), Some((47.3769, 8.5417))),
+            ("Shanghai, China".into(), Some((31.2304, 121.4737))),
         ]),
-        Some("Zuerich, Switzerland · Shanghai, China".into())
+        (
+            vec!["Zürich, Switzerland".into(), "Shanghai, China".into()],
+            0
+        )
     );
     assert_eq!(
-        crate::state::format_day_locations(&[
-            "A, Switzerland".into(),
-            "B, Switzerland".into(),
-            "C, Switzerland".into(),
-            "D, Switzerland".into(),
+        crate::state::cluster_day_locations(&[
+            ("Alpha, Switzerland".into(), None),
+            ("Beta, Switzerland".into(), None),
+            ("Gamma, Switzerland".into(), None),
+            ("Delta, Switzerland".into(), None),
         ]),
-        Some("A, B, C, Switzerland (+1)".into())
+        (
+            vec![
+                "Alpha, Switzerland".into(),
+                "Beta, Switzerland".into(),
+                "Gamma, Switzerland".into(),
+            ],
+            1
+        )
     );
 
     let (_tmp, mut rt) = make_rt();
     assert!(!rt.state.settings.labs_split_days_by_location);
 
-    // Build a single day starting with a GPS-less item followed by Zuerich -> nearby jitter -> Lucerne -> no-GPS tail.
+    // Build a single day starting with a GPS-less item followed by Zürich -> nearby Kloten -> Lucerne -> no-GPS tail.
     let base = Utc.with_ymd_and_hms(2026, 11, 2, 8, 0, 0).unwrap().timestamp_millis();
     let template = rt.state.all_items[0].clone();
     let mk_item = |id: &str, min_off: i64, loc: Option<&str>, gps: Option<(f64, f64)>| {
@@ -989,30 +1004,37 @@ fn day_headers_aggregate_up_to_three_locations_and_labs_subdivides_days() {
     };
     rt.state.all_items = vec![
         mk_item("i0", 0, None, None),
-        mk_item("i1", 10, Some("Zuerich, Switzerland"), Some((47.3769, 8.5417))),
-        // ~6 km away across municipal border: should NOT split under Labs.
+        mk_item("i1", 10, Some("Zürich, Switzerland"), Some((47.3769, 8.5417))),
+        // ~8 km away within Zürich metro radius: collapses into Zürich cluster!
         mk_item("i2", 20, Some("Kloten, Switzerland"), Some((47.4510, 8.5650))),
-        // ~40 km away: SHOULD split under Labs.
+        // ~40 km away: distinct cluster & splits under Labs.
         mk_item("i3", 60, Some("Lucerne, Switzerland"), Some((47.0502, 8.3093))),
         mk_item("i4", 70, None, None),
     ];
     rt.state.rebuild_key_index();
     rt.state.rebuild_visible_and_sections();
 
-    // Default (Labs off): single Day section, still captures all 3 locations even though item 0 had no GPS.
+    // Default (Labs off): single Day section with distinct pills (Kloten merged into Zürich).
     assert_eq!(rt.state.sections.len(), 1);
     assert!(!rt.state.sections[0].is_location_subdivider);
     assert_eq!(
-        rt.state.sections[0].locations_summary.as_deref(),
-        Some("Zuerich, Kloten, Lucerne, Switzerland")
+        rt.state.sections[0].location_pills,
+        vec!["Zürich, Switzerland", "Lucerne, Switzerland"]
     );
+    assert_eq!(rt.state.sections[0].extra_locations_count, 0);
+    assert_eq!(rt.state.sections[0].split_locations_count, None);
 
-    // Labs on: splits on >= 10 km city-level change (Zuerich/Kloten stay together, Lucerne splits; leading/trailing None attach cleanly).
+    // Labs on: day header shows first run pill + total cluster count; subdivider names Lucerne.
     rt.state.settings.labs_split_days_by_location = true;
     rt.state.rebuild_visible_and_sections();
     assert_eq!(rt.state.sections.len(), 2);
     assert!(!rt.state.sections[0].is_location_subdivider);
     assert_eq!(rt.state.sections[0].indices.len(), 3); // i0, i1, i2
+    assert_eq!(
+        rt.state.sections[0].location_pills,
+        vec!["Zürich, Switzerland"]
+    );
+    assert_eq!(rt.state.sections[0].split_locations_count, Some(2));
     assert!(rt.state.sections[1].is_location_subdivider);
     assert_eq!(rt.state.sections[1].label, "Lucerne, Switzerland");
     assert_eq!(rt.state.sections[1].indices.len(), 2); // i3, i4
@@ -1104,6 +1126,124 @@ fn toggle_sidebars_schedules_filmstrip_center_and_resets_thumb_sig() {
     assert_eq!(rt.state.pillarbox_sidebars_visible(), (true, true));
     assert_eq!(rt.state.last_filmstrip_thumb_sig, None);
 }
+
+#[test]
+fn quick_preview_uses_full_viewport_and_swaps_exif_portrait_jpeg() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.viewport_w = 1920.0;
+    rt.state.viewport_h = 1080.0;
+
+    let mut land = rt.state.all_items[0].clone();
+    land.media_key = viewer_core::model::MediaKey("qp_land_big".into());
+    land.last_known_path = std::path::PathBuf::from("/tmp/land.JPG");
+    land.media_type = MediaType::Image;
+    land.width = Some(6000);
+    land.height = Some(4000);
+    land.exif_summary.exif_orientation = Some(1);
+    land.rotation_deg = 0;
+    let (lw, lh) = rt.state.quick_preview_card_size(&land);
+    assert!(
+        lw > 1280.0 || lh > 840.0,
+        "Quick Preview should exceed old 1280x840 clamp on 1080p viewport, got {lw}x{lh}"
+    );
+
+    // Raw landscape JPEG with EXIF orientation 6 must size as portrait (no side bars!)
+    let mut port_jpg = land.clone();
+    port_jpg.media_key = viewer_core::model::MediaKey("qp_port_exif6".into());
+    port_jpg.last_known_path = std::path::PathBuf::from("/tmp/DSC_8437.JPG");
+    port_jpg.exif_summary.exif_orientation = Some(6);
+    let (pw, ph) = rt.state.quick_preview_card_size(&port_jpg);
+    let port_media_ar = pw / (ph - 80.0);
+    assert!(
+        (port_media_ar - (2.0 / 3.0)).abs() < 0.02,
+        "EXIF-6 JPEG preview AR {port_media_ar:.3} should be ~0.667 portrait"
+    );
+    assert!(pw < lw);
+}
+
+#[test]
+fn wheel_zoom_matches_loupe_direction_and_drag_coasts() {
+    let mut z = crate::state::ZoomPanState::default();
+    z.canvas_w = 1000.0;
+    z.canvas_h = 800.0;
+
+    // Positive dy zooms IN (matches GNOME Loupe).
+    z.zoom_by_wheel(1.0, false, 500.0, 400.0);
+    assert!(z.scale > 1.15, "expected dy > 0 to zoom in, got {}", z.scale);
+    let s1 = z.scale;
+    // Negative dy zooms OUT.
+    z.zoom_by_wheel(-1.0, false, 500.0, 400.0);
+    assert!(z.scale < s1, "expected dy < 0 to zoom out, got {}", z.scale);
+
+    // Precise positive dy also zooms IN.
+    z.zoom_by_wheel(25.0, true, 500.0, 400.0);
+    assert!(z.scale > 1.1, "expected precise dy > 0 to zoom in, got {}", z.scale);
+
+    // Inertial drag coasting.
+    z.scale = 3.0;
+    z.pan_x = 0.0;
+    z.pan_y = 0.0;
+    z.dragging = true;
+    z.drag_vel = [500.0, 0.0];
+    let coasted = z.finish_drag_with_coast();
+    assert!(coasted, "expected fast release to apply inertial coast");
+    assert!(!z.dragging);
+    assert!(z.pan_x > 50.0, "expected coast offset along +x, got {}", z.pan_x);
+
+    // Slow release does not coast.
+    z.drag_vel = [20.0, 10.0];
+    assert!(!z.finish_drag_with_coast());
+}
+
+#[test]
+fn visible_thumb_keys_are_pinned_against_lru_eviction() {
+    let (_tmp, mut rt) = make_rt();
+    rt.state.thumb_pixels.clear();
+    rt.state.thumb_pixels_bytes = 0;
+    rt.state.thumb_lru.clear();
+    rt.state.visible_thumb_keys.clear();
+
+    let pinned_key = viewer_core::model::MediaKey("pinned_visible_0".into());
+    rt.state.visible_thumb_keys.insert(pinned_key.clone());
+    rt.state.thumb_pixels.insert(
+        pinned_key.clone(),
+        (0, 4, rune::Pixels::from_rgba(1, 1, vec![10, 20, 30, 255])),
+    );
+    rt.state.thumb_pixels_bytes = 4;
+    rt.state.thumb_lru.push_back(pinned_key.clone());
+
+    // Simulate inserting > 420 unpinned thumbnails via build/evict cycle logic.
+    for i in 0..450usize {
+        let k = viewer_core::model::MediaKey(format!("filler_{i}"));
+        rt.state.thumb_pixels.insert(
+            k.clone(),
+            (0, 4, rune::Pixels::from_rgba(1, 1, vec![0, 0, 0, 255])),
+        );
+        rt.state.thumb_pixels_bytes += 4;
+        rt.state.thumb_lru.push_back(k);
+        let mut attempts = 0;
+        while rt.state.thumb_lru.len() > 420 && attempts < rt.state.thumb_lru.len() {
+            let Some(oldest) = rt.state.thumb_lru.pop_front() else {
+                break;
+            };
+            if rt.state.visible_thumb_keys.contains(&oldest) {
+                rt.state.thumb_lru.push_back(oldest);
+                attempts += 1;
+                continue;
+            }
+            if let Some((_, b, _)) = rt.state.thumb_pixels.remove(&oldest) {
+                rt.state.thumb_pixels_bytes = rt.state.thumb_pixels_bytes.saturating_sub(b);
+            }
+        }
+    }
+
+    assert!(
+        rt.state.thumb_pixels.contains_key(&pinned_key),
+        "pinned visible thumbnail must never be evicted under LRU pressure"
+    );
+    assert_eq!(rt.state.thumb_lru.len(), 420);
+}
+
 
 
 

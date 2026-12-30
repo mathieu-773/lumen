@@ -245,9 +245,13 @@ fn decode_heif_raw(
         .ok_or_else(|| DecodeError::Heif("non-UTF8 path".to_string()))?;
     let mut ctx =
         HeifContext::read_from_file(path_str).map_err(|e| DecodeError::Heif(e.to_string()))?;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8) as u32)
-        .unwrap_or(4);
+    let threads = if max_edge.is_some_and(|e| e <= 800) {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4) as u32)
+            .unwrap_or(2)
+    };
     ctx.set_max_decoding_threads(threads);
     let handle = ctx
         .primary_image_handle()

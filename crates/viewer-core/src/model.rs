@@ -190,9 +190,19 @@ impl MediaItem {
             .unwrap_or_default()
     }
 
-    /// Effective display dimensions after applying user `rotation_deg`.
+    /// Effective display dimensions after applying EXIF orientation (for non-HEIF/AVIF images
+    /// whose header dimensions stay raw) and user `rotation_deg`.
     pub fn effective_dimensions(&self) -> Option<(u32, u32)> {
-        let (w, h) = (self.width?, self.height?);
+        let (mut w, mut h) = (self.width?, self.height?);
+        if self.media_type == MediaType::Image
+            && !matches!(self.extension_upper().as_str(), "HEIC" | "HEIF" | "AVIF")
+            && self
+                .exif_summary
+                .exif_orientation
+                .is_some_and(|o| (5..=8).contains(&o))
+        {
+            std::mem::swap(&mut w, &mut h);
+        }
         if self.rotation_deg % 180 == 90 {
             Some((h, w))
         } else {

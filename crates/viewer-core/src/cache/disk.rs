@@ -10,7 +10,8 @@ use walkdir::WalkDir;
 
 use crate::model::MediaKey;
 
-pub const THUMB_CACHE_VERSION: &str = "v4";
+pub const THUMB_CACHE_VERSION: &str = "v5";
+const MTIME_TOUCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
 pub struct DiskThumbCache {
     root_dir: PathBuf,
@@ -52,8 +53,15 @@ impl DiskThumbCache {
     pub fn get(&self, key: &MediaKey) -> Option<Vec<u8>> {
         let path = self.path_for(key);
         let bytes = fs::read(&path).ok()?;
-        // Touch mtime lazily for LRU tracking (ignore errors on read-only FS).
-        let _ = touch_mtime(&path);
+        // Only update mtime for LRU tracking when older than 6 hours to avoid metadata write churn on scroll.
+        let should_touch = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+            .is_some_and(|age| age >= MTIME_TOUCH_INTERVAL);
+        if should_touch {
+            let _ = touch_mtime(&path);
+        }
         Some(bytes)
     }
 
@@ -144,8 +152,8 @@ fn touch_mtime(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove legacy unversioned v1 `<2-hex>/`, v2 (400 px), and v3 (600 px / low-res embedded) cache
-/// directories while leaving `v4/` and unrelated directories untouched.
+/// Remove legacy unversioned v1 `<2-hex>/`, v2 (400 px), v3 (600 px), and v4 (HDR race) cache
+/// directories while leaving `v5/` and unrelated directories untouched.
 fn cleanup_legacy_cache_dirs(base_dir: &Path) {
     let Ok(entries) = fs::read_dir(base_dir) else {
         return;
@@ -162,7 +170,7 @@ fn cleanup_legacy_cache_dirs(base_dir: &Path) {
             continue;
         };
         let is_v1_hex = name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
-        if is_v1_hex || name == "v2" || name == "v3" {
+        if is_v1_hex || matches!(name, "v2" | "v3" | "v4") {
             let _ = fs::remove_dir_all(&path);
         }
     }

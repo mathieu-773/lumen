@@ -85,9 +85,15 @@ fn build_pane(
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fit)
                 .scale(scale)
-                .scale_motion(rune::Anim::INSTANT)
+                .scale_motion(rune::Anim::new(rune::Curve::tween(
+                    0.14,
+                    rune::Easing::EASE_OUT,
+                )))
                 .offset(pan_x, pan_y)
-                .offset_motion(rune::Anim::INSTANT);
+                .offset_motion(rune::Anim::new(rune::Curve::tween(
+                    0.18,
+                    rune::Easing::EASE_OUT,
+                )));
             if let Some(it) = item {
                 let rot_delta = (it.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
                 if rot_delta != 0 {
@@ -103,6 +109,14 @@ fn build_pane(
             .child(text("Loading…").font(theme::body_style()).color(theme::text_muted())),
     };
 
+    let pane_cursor = if s.zoom.dragging && focused {
+        rune::Cursor::Grabbing
+    } else if scale > 1.01 {
+        rune::Cursor::Grab
+    } else {
+        rune::Cursor::Default
+    };
+
     let mut pane = el()
         .key(format!("compare-pane-{pane_idx}"))
         .grow(1.0)
@@ -110,6 +124,7 @@ fn build_pane(
         .min_h(0.0)
         .radius(6.0)
         .clip_soft(0.0)
+        .cursor(pane_cursor)
         .fill(theme::bg_surface())
         .border(
             if focused { 2.5 } else { 1.0 },
@@ -119,15 +134,21 @@ fn build_pane(
                 theme::border_subtle()
             },
         )
-        .on_layout_bounds(move |s: &mut AppState, rect, _bounds| {
+        .on_layout_bounds_tx(move |s: &mut AppState, rect, _bounds, tx: &mut rune::Tx| {
             let is_focused = matches!(
                 s.view_mode,
                 ViewMode::Compare { focused_pane, .. } if focused_pane == pane_idx
             );
             if is_focused && rect[2] > 60.0 && rect[3] > 60.0 {
-                s.zoom.canvas_w = rect[2];
-                s.zoom.canvas_h = rect[3];
+                if (s.zoom.canvas_w - rect[2]).abs() > 1.0
+                    || (s.zoom.canvas_h - rect[3]).abs() > 1.0
+                {
+                    s.zoom.canvas_w = rect[2];
+                    s.zoom.canvas_h = rect[3];
+                    return;
+                }
             }
+            tx.live_only();
         })
         .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut rune::Tx| {
             s.zoom.pointer_in_canvas = hovered;
@@ -172,22 +193,35 @@ fn build_pane(
                 return true;
             }
             s.zoom.zoom_by_wheel(ev.dy, ev.precise, ev.x, ev.y);
-            tx.instant();
+            if ev.precise {
+                tx.instant();
+            }
             true
         })
-        .on_drag(|s: &mut AppState, drag, tx| {
-            if drag.phase == Phase::Down && drag.clicks >= 2 {
-                s.zoom.reset();
-                tx.instant();
-                return;
-            }
-            if drag.phase == Phase::Down {
+        .on_drag(|s: &mut AppState, drag, tx| match drag.phase {
+            Phase::Down => {
+                if drag.clicks >= 2 {
+                    s.zoom.reset();
+                    return;
+                }
                 drag.data_xy = [s.zoom.pan_x, s.zoom.pan_y];
-            } else if drag.phase == Phase::Move && s.zoom.scale > 1.01 {
-                s.zoom.pan_x = drag.data_xy[0] + drag.dx;
-                s.zoom.pan_y = drag.data_xy[1] + drag.dy;
-                s.zoom.clamp_pan();
-                tx.instant();
+                if s.zoom.scale > 1.01 {
+                    s.zoom.note_drag_start(drag.x, drag.y);
+                }
+            }
+            Phase::Move => {
+                if s.zoom.scale > 1.01 {
+                    s.zoom.pan_x = drag.data_xy[0] + drag.dx;
+                    s.zoom.pan_y = drag.data_xy[1] + drag.dy;
+                    s.zoom.clamp_pan();
+                    s.zoom.note_drag_move(drag.x, drag.y);
+                    tx.instant();
+                }
+            }
+            Phase::Up => {
+                if !s.zoom.finish_drag_with_coast() {
+                    tx.instant();
+                }
             }
         })
         .child(media_el);

@@ -81,8 +81,7 @@ pub fn build_gallery(s: &AppState) -> El {
                                                     .font(theme::small_style())
                                                     .color(theme::text_primary()),
                                             ),
-                                        )
-                                        .child(el().w_full().h(2.0).fill(theme::accent())),
+                                        ),
                                 ),
                         ),
                 );
@@ -623,11 +622,13 @@ fn build_grid(s: &AppState) -> El {
         col().key("gallery-grid-justified")
             .w_full()
             .h_fit()
-            .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+            .on_layout_bounds_tx(|s: &mut AppState, rect, _bounds, tx: &mut Tx| {
                 if rect[2] > 120.0 && (s.gallery_grid_w - rect[2]).abs() > 4.0 {
                     s.gallery_cols = (rect[2] / CELL_W).floor().max(1.0) as usize;
                     s.gallery_grid_w = rect[2];
                     s.rebuild_justified_rows();
+                } else {
+                    tx.live_only();
                 }
             })
             .virtual_rows(
@@ -663,15 +664,17 @@ fn build_grid(s: &AppState) -> El {
         el().key("gallery-grid")
             .w_full()
             .h_fit()
-            .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+            .on_layout_bounds_tx(|s: &mut AppState, rect, _bounds, tx: &mut Tx| {
                 if rect[2] > 100.0 {
                     let cols = (rect[2] / CELL_W).floor().max(1.0) as usize;
                     if cols != s.gallery_cols || (s.gallery_grid_w - rect[2]).abs() > 2.0 {
                         s.gallery_cols = cols;
                         s.gallery_grid_w = rect[2];
                         s.rebuild_scrubber_cache();
+                        return;
                     }
                 }
+                tx.live_only();
             })
             .virtual_grid(
                 s.visible_indices.len(),
@@ -699,15 +702,17 @@ fn build_grid(s: &AppState) -> El {
         el().key("gallery-grid")
             .w_full()
             .h_fit()
-            .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+            .on_layout_bounds_tx(|s: &mut AppState, rect, _bounds, tx: &mut Tx| {
                 if rect[2] > 100.0 {
                     let cols = (rect[2] / CELL_W).floor().max(1.0) as usize;
                     if cols != s.gallery_cols || (s.gallery_grid_w - rect[2]).abs() > 2.0 {
                         s.gallery_cols = cols;
                         s.gallery_grid_w = rect[2];
                         s.rebuild_scrubber_cache();
+                        return;
                     }
                 }
+                tx.live_only();
             })
             .virtual_grid_sections(
                 grid_sections,
@@ -775,15 +780,49 @@ fn build_grid(s: &AppState) -> El {
             } else {
                 s.gallery_scroll_y = pos.offset[1].max(0.0);
             }
+            s.sync_scrubber_thumb_live();
             if restored_scroll
-                || (s.gallery_scroll_y - s.last_thumb_scroll_y).abs() >= 24.0
+                || (s.gallery_scroll_y - s.last_thumb_scroll_y).abs() >= 120.0
                 || s.last_thumb_req_sig.is_none()
             {
                 s.last_thumb_scroll_y = s.gallery_scroll_y;
                 s.request_thumbnails_for_viewport();
             }
+            tx.live_only();
+        })
+        .on_scroll_end_state(|s: &mut AppState, pos: rune::ScrollPos, tx: &mut Tx| {
+            if pos.viewport[1] > 100.0 {
+                s.gallery_viewport_h = pos.viewport[1];
+            }
+            if s.pending_gallery_scroll.is_none() {
+                s.gallery_scroll_y = pos.offset[1].max(0.0);
+            }
+            s.sync_scrubber_thumb_live();
+            s.last_thumb_scroll_y = s.gallery_scroll_y;
+            s.request_thumbnails_for_viewport();
+            tx.live_only();
         })
         .child(grid_child)
+}
+
+fn build_location_pill(label: &str) -> El {
+    row()
+        .px(8.0)
+        .py(2.5)
+        .radius(10.0)
+        .gap(4.0)
+        .items_center()
+        .shrink()
+        .fill(theme::bg_elevated())
+        .border(1.0, theme::border_subtle())
+        .child(icons::svg(&icons::MAP_PIN, 11.5, theme::text_muted()))
+        .child(
+            text(label.to_string())
+                .font(theme::small_style())
+                .color(theme::text_secondary())
+                .truncate()
+                .shrink(),
+        )
 }
 
 fn build_section_header(s: &AppState, sec_idx: usize) -> El {
@@ -803,14 +842,7 @@ fn build_section_header(s: &AppState, sec_idx: usize) -> El {
             .items_center()
             .gap(8.0)
             .fill(theme::bg_canvas())
-            .child(icons::svg(&icons::MAP_PIN, 12.5, theme::text_muted()))
-            .child(
-                text(sec.label.clone())
-                    .font(theme::body_medium_style())
-                    .color(theme::text_secondary())
-                    .truncate()
-                    .shrink(),
-            )
+            .child(build_location_pill(&sec.label))
             .child(el().grow(1.0).h(1.0).fill(theme::border_subtle()))
             .child(
                 text(count_str)
@@ -824,7 +856,7 @@ fn build_section_header(s: &AppState, sec_idx: usize) -> El {
         .h(SECTION_HDR_H)
         .px(4.0)
         .items_center()
-        .gap(10.0)
+        .gap(8.0)
         .fill(theme::bg_canvas())
         .child(
             text(sec.label.clone())
@@ -833,27 +865,29 @@ fn build_section_header(s: &AppState, sec_idx: usize) -> El {
                 .truncate()
                 .shrink(),
         );
-    if let Some(ref locs) = sec.locations_summary {
-        hdr = hdr
-            .child(
-                text("·")
-                    .font(theme::small_style())
-                    .color(theme::text_muted()),
-            )
-            .child(
-                row()
-                    .gap(4.0)
-                    .items_center()
-                    .shrink()
-                    .child(icons::svg(&icons::MAP_PIN, 12.5, theme::text_muted()))
-                    .child(
-                        text(locs.clone())
-                            .font(theme::body_medium_style())
-                            .color(theme::text_secondary())
-                            .truncate()
-                            .shrink(),
-                    ),
-            );
+    for pill in &sec.location_pills {
+        hdr = hdr.child(build_location_pill(pill));
+    }
+    if sec.extra_locations_count > 0 {
+        hdr = hdr.child(
+            el().px(7.0)
+                .py(2.5)
+                .radius(10.0)
+                .fill(theme::bg_elevated())
+                .border(1.0, theme::border_subtle())
+                .child(
+                    text(format!("+{}", sec.extra_locations_count))
+                        .font(theme::small_style())
+                        .color(theme::text_muted()),
+                ),
+        );
+    }
+    if let Some(n) = sec.split_locations_count {
+        hdr = hdr.child(
+            text(format!("· {n} locations"))
+                .font(theme::small_style())
+                .color(theme::text_muted()),
+        );
     }
     hdr.child(
         text(count_str)
@@ -1155,14 +1189,6 @@ fn build_smart_scrubber(s: &AppState) -> El {
     let ticks = &s.scrubber_cache.major_ticks;
     let bins = &s.scrubber_cache.bins;
     let rail_h = s.scrubber_rail_h.max(200.0);
-    let total_h = s.scrubber_cache.total_h.max(s.gallery_total_height()).max(1.0);
-    let max_scroll = (total_h - s.gallery_viewport_h).max(0.0);
-    let scroll_frac = if max_scroll > 0.5 {
-        (s.gallery_scroll_y / max_scroll).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let thumb_y = (scroll_frac * (rail_h - 4.0).max(0.0)).clamp(0.0, (rail_h - 4.0).max(0.0));
 
     let mut rail = el()
         .key("date-scrubber")
@@ -1170,10 +1196,12 @@ fn build_smart_scrubber(s: &AppState) -> El {
         .h_full()
         .fill(Color::TRANSPARENT)
         .cursor(Cursor::Pointer)
-        .on_layout_bounds(|s: &mut AppState, rect, _bounds| {
+        .on_layout_bounds_tx(|s: &mut AppState, rect, _bounds, tx: &mut Tx| {
             if rect[3] > 60.0 && (s.scrubber_rail_h - rect[3]).abs() > 2.0 {
                 s.scrubber_rail_h = rect[3];
                 s.rebuild_scrubber_cache();
+            } else {
+                tx.live_only();
             }
         })
         .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut Tx| {
@@ -1184,7 +1212,14 @@ fn build_smart_scrubber(s: &AppState) -> El {
         })
         .on_pointer_move_local(|s: &mut AppState, ev: PointerEvent, tx: &mut Tx| {
             if ev.h > 1.0 {
-                s.scrubber_hover_frac = Some((ev.y / ev.h).clamp(0.0, 1.0));
+                let next_frac = (ev.y / ev.h).clamp(0.0, 1.0);
+                if s.scrubber_hover_frac
+                    .is_some_and(|prev| (prev - next_frac).abs() < 0.002)
+                {
+                    tx.live_only();
+                    return;
+                }
+                s.scrubber_hover_frac = Some(next_frac);
                 tx.instant();
             }
         })
@@ -1198,6 +1233,7 @@ fn build_smart_scrubber(s: &AppState) -> El {
                     let y = s.scroll_y_for_scrubber_frac(frac);
                     s.gallery_scroll_y = y;
                     s.last_thumb_scroll_y = y;
+                    s.sync_scrubber_thumb_live();
                     tx.scroll_to_instant("gallery-scroll", 0.0, y);
                     tx.instant();
                     s.request_thumbnails_for_viewport();
@@ -1206,6 +1242,7 @@ fn build_smart_scrubber(s: &AppState) -> El {
                     s.scrubber_hover_frac = Some(frac);
                     let y = s.scroll_y_for_scrubber_frac(frac);
                     s.gallery_scroll_y = y;
+                    s.sync_scrubber_thumb_live();
                     tx.scroll_to_instant("gallery-scroll", 0.0, y);
                     tx.instant();
                     // Throttle thumbnail decode churn during fast drags; flush immediately on Up.
@@ -1278,13 +1315,14 @@ fn build_smart_scrubber(s: &AppState) -> El {
         );
     }
 
-    // Current scroll position marker when not actively hovering/dragging.
+    // Current scroll position marker updated directly via Live offset (zero scroll rebuilds).
     rail.child(
         el().key("scrubber-thumb")
             .w(12.0)
             .h(3.0)
             .radius(1.5)
-            .absolute(SCRUBBER_W - 18.0, thumb_y)
+            .absolute(SCRUBBER_W - 18.0, 0.0)
+            .live_offset(&s.scrubber_thumb_offset)
             .fill(theme::accent()),
     )
 }

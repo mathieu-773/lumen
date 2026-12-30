@@ -20,6 +20,7 @@ import io
 import os
 import struct
 import sys
+import unicodedata
 import urllib.request
 import zipfile
 from collections import Counter
@@ -31,6 +32,10 @@ REQUIRED_COUNTRIES = [
     "DE", "FR", "IT", "GB", "ES", "NL", "AT",
 ]
 OUT_PATH = Path(__file__).resolve().parent.parent / "crates" / "viewer-core" / "assets" / "cities5000.bin.gz"
+
+
+def is_latin_name(s: str) -> bool:
+    return bool(s) and all((not ch.isalpha()) or ("LATIN" in unicodedata.name(ch, "")) for ch in s)
 
 
 def fetch_zip(url: str) -> bytes:
@@ -67,7 +72,9 @@ def main() -> None:
                 feature_code = cols[7].strip().upper()
                 if feature_code == "PPLX":
                     continue
-                name = cols[2].strip() or cols[1].strip()
+                utf8_name = cols[1].strip()
+                ascii_name = cols[2].strip()
+                name = utf8_name if is_latin_name(utf8_name) else (ascii_name or utf8_name)
                 if not name:
                     continue
                 country = cols[8].strip().upper()

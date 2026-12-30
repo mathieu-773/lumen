@@ -31,6 +31,29 @@ impl CityRecord {
     }
 }
 
+/// Persisted SQLite `PRAGMA user_version` tracking reverse-geocoder label semantics.
+/// Bumped to `3` for UTF-8 Latin umlauts + population-scaled metro-anchor resolution.
+pub const GEOCODER_VERSION: i32 = 3;
+
+/// Returns the metro capture radius (km) scaled by city population so inner suburbs
+/// (e.g. Pudong/Qibao -> Shanghai, Kloten/Rümlang -> Zürich) collapse cleanly to their metro
+/// center while distant towns (e.g. Suzhou, Winterthur, Zermatt) stay distinct.
+pub fn metro_radius_km(population: u32) -> f64 {
+    if population >= 10_000_000 {
+        30.0
+    } else if population >= 3_000_000 {
+        22.0
+    } else if population >= 1_000_000 {
+        16.0
+    } else if population >= 300_000 {
+        12.0
+    } else if population >= 100_000 {
+        7.5
+    } else {
+        0.0
+    }
+}
+
 /// Returns `true` if a persisted `location_label` still uses a raw 2-letter ISO suffix
 /// (e.g. `"Huangpu, CN"` or `"Rumlang, CH"`) and should be upgraded to full country names +
 /// population-weighted city resolution.
@@ -134,11 +157,16 @@ impl ReverseGeocoder {
         self.cities.iter().any(|c| c.country_str() == cc)
     }
 
-    /// Nearest prominent city lookup in `< 50 µs`.
-    /// Considers the 16 closest cities and boosts major population centers inside metro
-    /// proximity so e.g. Shanghai Bund resolves to `"Shanghai, China"` instead of `"Huangpu"`,
-    /// and Zurich Airport resolves to `"Kloten, Switzerland"` / `"Zurich, Switzerland"` instead
-    /// of tiny neighboring suburbs.
+    pub fn cluster_radius_km(&self, lat: f64, lon: f64) -> f64 {
+        self.lookup_record(lat, lon)
+            .map(|c| metro_radius_km(c.population).max(12.0))
+            .unwrap_or(12.0)
+    }
+
+    /// Nearest prominent city / metro-anchor lookup in `< 50 µs`.
+    /// Considers the 32 closest cities, snapping suburbs inside a same-country metro anchor's
+    /// population-scaled radius (e.g. Pudong/Qibao -> `"Shanghai, China"`, Kloten/Rümlang ->
+    /// `"Zürich, Switzerland"`), while keeping distant or isolated places intact.
     pub fn lookup(&self, lat: f64, lon: f64) -> Option<String> {
         self.lookup_record(lat, lon).map(CityRecord::label)
     }
@@ -148,24 +176,62 @@ impl ReverseGeocoder {
             return None;
         }
         let query = lat_lon_to_unit_vec(lat, lon);
-        let k = NonZeroUsize::new(16.min(self.cities.len().max(1)))?;
+        let k = NonZeroUsize::new(32.min(self.cities.len().max(1)))?;
         let results = self
             .tree
             .query(&query)
             .nearest_n::<SquaredEuclidean<f32>>(k)
             .execute();
 
-        let mut best: Option<(&CityRecord, f64)> = None;
+        let mut closest: Option<(&CityRecord, f64)> = None;
+        let mut candidates: Vec<(&CityRecord, f64)> = Vec::with_capacity(results.len());
         for nn in results {
             let Some(city) = self.cities.get(nn.item as usize) else {
                 continue;
             };
             // Chord distance on unit sphere -> approximate great-circle km.
             let dist_km = (nn.distance.max(0.0) as f64).sqrt() * 6371.0;
-            // Mild population prominence weighting:
-            // - A major metro (1M+) within ~12 km easily beats an inner district (200k-900k).
-            // - A town like Kloten (~20k) beats a smaller village like Rumlang (~8k) at similar distance.
-            // - Isolated mountain resorts like Zermatt (~5.8k) stay intact because no metro is nearby.
+            if closest.map(|(_, d)| dist_km < d).unwrap_or(true) {
+                closest = Some((city, dist_km));
+            }
+            candidates.push((city, dist_km));
+        }
+
+        let (closest_city, _) = closest?;
+
+        // Check same-country metro anchors covering this point.
+        let mut best_anchor: Option<(&CityRecord, f64)> = None;
+        for &(city, dist_km) in &candidates {
+            if city.country_code != closest_city.country_code {
+                continue;
+            }
+            let radius = metro_radius_km(city.population);
+            if radius <= 0.0 || dist_km > radius {
+                continue;
+            }
+            let qualifies = city.population >= closest_city.population.saturating_mul(2)
+                || (dist_km <= 8.0 && city.population > closest_city.population);
+            if !qualifies {
+                continue;
+            }
+            let replace = match best_anchor {
+                None => true,
+                Some((prev, prev_d)) => {
+                    city.population > prev.population
+                        || (city.population == prev.population && dist_km < prev_d)
+                }
+            };
+            if replace {
+                best_anchor = Some((city, dist_km));
+            }
+        }
+        if let Some((anchor, _)) = best_anchor {
+            return Some(anchor);
+        }
+
+        // Fallback: mild prominence-weighted nearest score.
+        let mut best: Option<(&CityRecord, f64)> = None;
+        for &(city, dist_km) in &candidates {
             let pop = (city.population as f64).max(1_000.0);
             let promo_bonus = if dist_km <= 15.0 {
                 (pop / 10_000.0).ln().max(0.0) * 1.15

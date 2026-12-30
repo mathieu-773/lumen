@@ -311,7 +311,45 @@ impl LibraryStore {
         Ok(out)
     }
 
-    /// Batch-update upgraded `location_label` strings (e.g., migrating `"CN"` -> `"China"`).
+    /// Read `PRAGMA user_version` (used to trigger one-shot reverse-geocoder label migrations).
+    pub fn geocoder_version(&self) -> i32 {
+        self.conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0)
+    }
+
+    /// Persist `PRAGMA user_version` after completing a reverse-geocoder label migration.
+    pub fn set_geocoder_version(&self, ver: i32) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version = {ver};"))?;
+        Ok(())
+    }
+
+    /// Return all media rows that have GPS coordinates `(media_key, lat, lon, location_label)`.
+    pub fn list_all_gps_keys(
+        &self,
+    ) -> Result<Vec<(MediaKey, f64, f64, Option<String>)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT media_key, gps_lat, gps_lon, location_label
+             FROM media_items
+             WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            let lat: f64 = row.get(1)?;
+            let lon: f64 = row.get(2)?;
+            let label: Option<String> = row.get(3)?;
+            Ok((MediaKey(key), lat, lon, label))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Batch-update upgraded `location_label` strings (e.g., migrating `"CN"` -> `"China"` or
+    /// re-geocoding UTF-8 umlauts and metro-clustered city names).
     pub fn update_location_labels_batch(
         &mut self,
         updates: &[(MediaKey, String)],
