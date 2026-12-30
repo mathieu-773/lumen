@@ -146,6 +146,8 @@ pub struct ExifSummary {
     pub base_transfer: Option<BaseTransfer>,
     #[serde(default)]
     pub video_rotation_deg: Option<u16>,
+    #[serde(default)]
+    pub heic_dims_verified: bool,
     pub color_space: Option<String>,
 }
 
@@ -190,17 +192,30 @@ impl MediaItem {
             .unwrap_or_default()
     }
 
-    /// Effective display dimensions after applying EXIF orientation (for non-HEIF/AVIF images
-    /// whose header dimensions stay raw) and user `rotation_deg`.
-    pub fn effective_dimensions(&self) -> Option<(u32, u32)> {
-        let (mut w, mut h) = (self.width?, self.height?);
-        if self.media_type == MediaType::Image
-            && !matches!(self.extension_upper().as_str(), "HEIC" | "HEIF" | "AVIF")
+    /// True for legacy pre-0.5.0 HEIC/HEIF/AVIF rows whose SQLite dimensions stayed raw landscape
+    /// despite EXIF orientation 5..=8, triggering a one-shot `libheif` header re-probe on scan.
+    pub fn needs_heic_dim_reprobe(&self) -> bool {
+        self.media_type == MediaType::Image
+            && !self.exif_summary.heic_dims_verified
+            && matches!(self.extension_upper().as_str(), "HEIC" | "HEIF" | "AVIF")
             && self
                 .exif_summary
                 .exif_orientation
                 .is_some_and(|o| (5..=8).contains(&o))
-        {
+            && self.width.zip(self.height).is_some_and(|(w, h)| w > h)
+    }
+
+    /// Effective display dimensions after applying EXIF orientation (swapping non-HEIF/AVIF raw
+    /// dims, or defensively swapping stale pre-0.5.0 portrait HEIF/AVIF rows with `w > h`) and
+    /// user `rotation_deg`.
+    pub fn effective_dimensions(&self) -> Option<(u32, u32)> {
+        let (mut w, mut h) = (self.width?, self.height?);
+        let is_heif = matches!(self.extension_upper().as_str(), "HEIC" | "HEIF" | "AVIF");
+        let has_rot_90_270 = self
+            .exif_summary
+            .exif_orientation
+            .is_some_and(|o| (5..=8).contains(&o));
+        if self.media_type == MediaType::Image && has_rot_90_270 && (!is_heif || w > h) {
             std::mem::swap(&mut w, &mut h);
         }
         if self.rotation_deg % 180 == 90 {
@@ -983,5 +998,58 @@ pub fn format_camera_name(make: Option<&str>, model: Option<&str>) -> Option<Str
         }
         (Some(mk), None) => Some(mk),
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod heic_dim_tests {
+    use super::*;
+
+    fn mk_heic(w: u32, h: u32, orient: Option<u16>, verified: bool, rot_deg: u16) -> MediaItem {
+        MediaItem {
+            media_key: MediaKey("test_heic".into()),
+            last_known_path: PathBuf::from("/tmp/IMG_0671.HEIC"),
+            file_size: 100,
+            media_type: MediaType::Image,
+            width: Some(w),
+            height: Some(h),
+            captured_utc_ms: None,
+            timestamp_source: TimestampSource::Mtime,
+            tz_offset_min: None,
+            camera_make: None,
+            camera_model: None,
+            exif_summary: ExifSummary {
+                exif_orientation: orient,
+                heic_dims_verified: verified,
+                ..ExifSummary::default()
+            },
+            gps_lat: None,
+            gps_lon: None,
+            location_label: None,
+            rating: 0,
+            is_favorite: false,
+            is_rejected: false,
+            rotation_deg: rot_deg,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn stale_portrait_heic_swaps_and_flags_reprobe_without_double_swap() {
+        let stale = mk_heic(4032, 3024, Some(6), false, 0);
+        assert!(stale.needs_heic_dim_reprobe());
+        assert_eq!(stale.effective_dimensions(), Some((3024, 4032)));
+
+        let stale_rot90 = mk_heic(4032, 3024, Some(6), false, 90);
+        assert_eq!(stale_rot90.effective_dimensions(), Some((4032, 3024)));
+
+        // Already-upright 0.5.0+/0.6.0 row must NOT double-swap or trigger re-probe.
+        let fresh = mk_heic(3024, 4032, Some(6), false, 0);
+        assert!(!fresh.needs_heic_dim_reprobe());
+        assert_eq!(fresh.effective_dimensions(), Some((3024, 4032)));
+
+        // Verified row must never loop in re-probe even if genuinely landscape.
+        let verified_landscape = mk_heic(4032, 3024, Some(6), true, 0);
+        assert!(!verified_landscape.needs_heic_dim_reprobe());
     }
 }

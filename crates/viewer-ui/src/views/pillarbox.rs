@@ -293,9 +293,9 @@ fn build_video_element(
         .key(key)
         .video(player, SurfaceFit::Fit)
         .scale(scale)
-        .scale_motion(rune::Anim::INSTANT)
+        .scale_motion(zoom_spring())
         .offset(pan_x, pan_y)
-        .offset_motion(rune::Anim::INSTANT);
+        .offset_motion(zoom_spring());
     if rot_deg % 180 == 90 {
         let box_w = s.zoom.canvas_h.max(200.0);
         let box_h = s.zoom.canvas_w.max(200.0);
@@ -310,6 +310,12 @@ fn build_video_element(
         vid = vid.rotate((rot_deg as f32).to_radians());
     }
     Some(vid)
+}
+
+/// Critically damped spring shared by both `scale_motion` and `offset_motion` so zooming
+/// around the cursor stays strictly anchored with zero left-right phase skew.
+pub(crate) fn zoom_spring() -> rune::Anim {
+    rune::Anim::new(rune::Curve::Spring(rune::Spring::new(0.16, 0.0)))
 }
 
 fn build_canvas(s: &AppState, item: &MediaItem) -> El {
@@ -329,9 +335,9 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fit)
                 .scale(scale)
-                .scale_motion(rune::Anim::INSTANT)
+                .scale_motion(zoom_spring())
                 .offset(pan_x, pan_y)
-                .offset_motion(rune::Anim::INSTANT);
+                .offset_motion(zoom_spring());
             let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
             if rot_delta != 0 {
                 m = m.rotate((rot_delta as f32).to_radians());
@@ -357,15 +363,9 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                     .h_full()
                     .pixels_fit(px, SurfaceFit::Fit)
                     .scale(scale)
-                    .scale_motion(rune::Anim::new(rune::Curve::tween(
-                        0.14,
-                        rune::Easing::EASE_OUT,
-                    )))
+                    .scale_motion(zoom_spring())
                     .offset(pan_x, pan_y)
-                    .offset_motion(rune::Anim::new(rune::Curve::tween(
-                        0.18,
-                        rune::Easing::EASE_OUT,
-                    )));
+                    .offset_motion(zoom_spring());
                 let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
                 if rot_delta != 0 {
                     m = m.rotate((rot_delta as f32).to_radians());
@@ -424,6 +424,10 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
             if ev.cancelled {
                 return false;
             }
+            s.zoom.content_aspect = s
+                .current_item()
+                .map(|i| i.aspect_ratio())
+                .unwrap_or(4.0 / 3.0);
             let factor = 1.0 + ev.delta;
             s.zoom.zoom_at(factor, ev.x, ev.y);
             s.request_full_res_1to1_if_zoomed();
@@ -431,6 +435,10 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
             true
         })
         .on_wheel(|s: &mut AppState, ev, tx: &mut Tx| {
+            s.zoom.content_aspect = s
+                .current_item()
+                .map(|i| i.aspect_ratio())
+                .unwrap_or(4.0 / 3.0);
             if ev.precise && !ev.mods.ctrl && !ev.mods.cmd && s.zoom.scale > 1.01 {
                 s.zoom.pan_by(-ev.dx, -ev.dy);
                 tx.instant();
@@ -447,12 +455,15 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
             if ev.w > 1.0 && ev.h > 1.0 {
                 s.zoom.canvas_w = ev.w;
                 s.zoom.canvas_h = ev.h;
+                let moved = (ev.x - s.zoom.pointer_x).hypot(ev.y - s.zoom.pointer_y);
                 s.zoom.pointer_x = ev.x;
                 s.zoom.pointer_y = ev.y;
                 s.zoom.pointer_in_canvas = true;
                 s.zoom.cursor_x = (ev.x / ev.w).clamp(0.0, 1.0);
                 s.zoom.cursor_y = (ev.y / ev.h).clamp(0.0, 1.0);
-                if s.zoom.loupe_active {
+                if !s.zoom.loupe_active || moved < 1.0 {
+                    tx.live_only();
+                } else if s.clock_secs - s.zoom.loupe_started_at >= 0.18 {
                     tx.instant();
                 }
             }
@@ -460,28 +471,42 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
         .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
             Phase::Down => {
                 s.clear_keyboard_focus();
+                s.zoom.stop_coast();
+                s.zoom.content_aspect = s
+                    .current_item()
+                    .map(|i| i.aspect_ratio())
+                    .unwrap_or(4.0 / 3.0);
                 if drag.clicks >= 2 {
                     s.zoom.reset();
                     return;
                 }
                 drag.data_xy = [s.zoom.pan_x, s.zoom.pan_y];
                 if s.zoom.scale > 1.01 {
-                    s.zoom.note_drag_start(drag.x, drag.y);
+                    s.zoom.dragging = true;
+                    tx.instant();
                 }
             }
             Phase::Move => {
                 if s.zoom.scale > 1.01 {
+                    s.zoom.stop_coast();
+                    s.zoom.content_aspect = s
+                        .current_item()
+                        .map(|i| i.aspect_ratio())
+                        .unwrap_or(4.0 / 3.0);
                     s.zoom.pan_x = drag.data_xy[0] + drag.dx;
                     s.zoom.pan_y = drag.data_xy[1] + drag.dy;
                     s.zoom.clamp_pan();
-                    s.zoom.note_drag_move(drag.x, drag.y);
                     tx.instant();
                 }
             }
             Phase::Up => {
-                if !s.zoom.finish_drag_with_coast() {
-                    tx.instant();
+                if drag.cancelled {
+                    s.zoom.dragging = false;
+                    s.zoom.stop_coast();
+                } else if s.zoom.start_coast(drag.velocity, s.clock_secs) {
+                    tx.wake_after(std::time::Duration::from_millis(8));
                 }
+                tx.instant();
             }
         })
         .child(media_inner);

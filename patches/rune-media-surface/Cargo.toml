@@ -1,0 +1,45 @@
+[package]
+name = "rune-media-surface"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+description = "Zero-copy native video surfaces (IOSurface, D3D shared textures, Linux dmabufs, AHardwareBuffer, web external textures), refcounted video frame handles, and rational time primitives for Rune (patched by Lumen for perceptual HLG->SDR tone mapping)."
+
+[features]
+default = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "rune-gpu/default"]
+dx12-backend = ["rune-gpu/dx12-backend"]
+metal-backend = ["rune-gpu/metal-backend"]
+web-surface = []
+web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+wgsl-compiler = ["dep:rune-wgsl-gpu", "rune-gpu/wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
+wgpu-metal-fallback = []
+test-hooks = []
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["min_const_generics"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", default-features = false }
+rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", default-features = false }
+rune-image = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", default-features = false }
+rune-staging = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc" }
+rune-wgsl-gpu = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", default-features = false, optional = true }
+
+[dev-dependencies]
+rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", default-features = false, features = ["test-shader-archives"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", default-features = false }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+web-sys = { version = "0.3", optional = true, features = ["CanvasRenderingContext2d", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "ImageBitmap", "OffscreenCanvas", "VideoFrame", "Window"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+rune-objc = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc", features = ["core-graphics", "core-video", "foundation", "io-surface", "metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { git = "https://github.com/anomalyco/rune", rev = "ed8d5b0e8735fcee7791ce223667159d1264e7cc" }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = { version = "0.2.191", default-features = false, features = ["std"] }

@@ -826,11 +826,14 @@ impl CoreEngine {
                                                             .exif_summary
                                                             .base_transfer
                                                             .is_none());
-                                            // Skip hashing & EXIF completely when size matches, dims exist, and video metadata is current.
+                                            let heic_needs_reprobe =
+                                                existing.needs_heic_dim_reprobe();
+                                            // Skip hashing & EXIF completely when size matches, dims exist, and metadata is current.
                                             if existing.file_size == f.file_size
                                                 && existing.width.is_some()
                                                 && existing.height.is_some()
                                                 && !video_needs_reprobe
+                                                && !heic_needs_reprobe
                                             {
                                                 live_keys.insert(existing.media_key.clone());
                                                 continue;

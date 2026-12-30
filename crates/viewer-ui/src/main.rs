@@ -203,6 +203,16 @@ fn setup(s: &mut AppState, waker: Waker) {
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.poll_events(now);
 
+    if s.zoom.is_coasting() {
+        if s.zoom.step_coast(now) {
+            changed = true;
+            tx.instant();
+        }
+        if s.zoom.is_coasting() {
+            tx.wake_after(std::time::Duration::from_millis(8));
+        }
+    }
+
     if let Some((_, ref player)) = s.video_player {
         let playing = player.is_playing();
         let seeking = player.is_seeking();

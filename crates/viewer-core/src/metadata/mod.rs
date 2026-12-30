@@ -67,6 +67,7 @@ pub fn build_media_item(file: &DiscoveredFile, media_key: MediaKey) -> MediaItem
                     shutter_speed: ex.shutter_speed,
                     iso: ex.iso,
                     exif_orientation: ex.orientation,
+                    heic_dims_verified: ex.heic_dims_verified,
                     ..ExifSummary::default()
                 },
                 gps_lat: ex.gps_lat,

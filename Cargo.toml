@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
@@ -109,3 +109,4 @@ opt-level = 3
 
 [patch."https://github.com/anomalyco/rune"]
 rune-media-av = { path = "patches/rune-media-av" }
+rune-media-surface = { path = "patches/rune-media-surface" }

@@ -487,6 +487,10 @@ impl GstElementRef {
         super::dmabuf::appsink_downgrade_to_system_memory(self.api, self.ptr);
     }
 
+    pub(in crate::video::linux) fn install_video_meta_allocation_probe(&self) -> bool {
+        super::dmabuf::install_appsink_video_meta_allocation_probe(self.api, self.ptr)
+    }
+
     pub(in crate::video::linux) fn connect_gpu_decoder_sort(
         &self,
         gpu: crate::native_surface::linux::RenderGpuInfo,

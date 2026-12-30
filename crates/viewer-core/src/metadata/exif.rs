@@ -15,6 +15,7 @@ use crate::metadata::timestamp::{parse_exif_datetime, parse_offset_minutes};
 pub struct ParsedExif {
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub heic_dims_verified: bool,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub focal_length_mm: Option<f32>,
@@ -59,6 +60,7 @@ pub fn parse_image_exif(path: &Path) -> ParsedExif {
             if w > 0 && h > 0 {
                 parsed.width = Some(w);
                 parsed.height = Some(h);
+                parsed.heic_dims_verified = true;
             }
         }
         return parsed;

@@ -119,21 +119,22 @@ fn build_appsink_caps_handles_explicit_modifiers_linear_and_fallbacks() {
     assert_eq!(
         caps,
         concat!(
-            "video/x-raw(memory:DMABuf,meta:GstVideoMeta),format=(string)DMA_DRM,",
+            "video/x-raw(memory:DMABuf),format=(string)DMA_DRM,",
             "drm-format=(string){NV12:0x0100000000000002,NV12,P010:0x0200000012345678,AR24,XB24}; ",
-            "video/x-raw(memory:DMABuf,meta:GstVideoMeta),format=(string){NV12,BGRA,RGBx}; ",
-            "video/x-raw,format=(string){NV12,BGRA,RGBA}"
+            "video/x-raw(memory:DMABuf),format=(string){NV12,BGRA,RGBx}; ",
+            "video/x-raw,format=(string){P010_10LE,NV12,BGRA,RGBA}"
         )
     );
     assert!(!caps.contains("00ffffffffffffff"));
+    assert!(!caps.contains("meta:GstVideoMeta"));
 
-    // Tiled-only modifiers (no linear support) omit the legacy linear DMABuf branch so GStreamer
-    // cannot negotiate unimportable linear dmabufs.
+    // Tiled-only modifiers (no linear support, no P010) omit the legacy linear DMABuf branch and
+    // keep the 8-bit system-memory fallback.
     let tiled_only = build_appsink_caps(&[(DRM_FORMAT_NV12, intel_y_tiled)], true);
     assert_eq!(
         tiled_only,
         concat!(
-            "video/x-raw(memory:DMABuf,meta:GstVideoMeta),format=(string)DMA_DRM,",
+            "video/x-raw(memory:DMABuf),format=(string)DMA_DRM,",
             "drm-format=(string){NV12:0x0100000000000002}; ",
             "video/x-raw,format=(string){NV12,BGRA,RGBA}"
         )
@@ -995,5 +996,29 @@ fn worker_handle_missing_file_fails_asynchronously_via_waker() {
         matches!(handle.item(), Item::Failed(msg) if msg.contains("no such file")),
         "expected missing-file failure, got {:?}",
         handle.item()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn video_meta_allocation_probe_installs_on_appsink() {
+    assert_eq!(super::abi::GST_QUERY_ALLOCATION, 35846);
+    assert_eq!(super::abi::GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, 0x200);
+    assert_eq!(super::abi::GST_PAD_PROBE_OK, 1);
+
+    let Ok(api) = super::abi::gst_api() else {
+        return;
+    };
+    assert!(api.gst_pad_add_probe.is_some());
+    assert!(api.gst_query_add_allocation_meta.is_some());
+    if !api.supports_dmabuf() {
+        return;
+    }
+    let Ok(sink) = super::ffi::GstElementRef::make(api, c"appsink") else {
+        return;
+    };
+    assert!(
+        sink.install_video_meta_allocation_probe(),
+        "downstream GST_QUERY_ALLOCATION probe must install on appsink sink pad"
     );
 }

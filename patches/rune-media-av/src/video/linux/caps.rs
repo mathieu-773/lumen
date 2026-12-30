@@ -13,6 +13,11 @@ use std::sync::Arc;
 /// on the GPU) and accepts `BGRA` / `RGBA` for RGB or alpha-bearing streams.
 pub(super) const VIDEO_APPSINK_CAPS: &str = "video/x-raw,format=(string){NV12,BGRA,RGBA}";
 
+/// System-memory fallback caps when the active Vulkan device supports 10-bit `P010` uploads
+/// (`TEXTURE_FORMAT_16BIT_NORM`), avoiding lossy CPU 10-bit->8-bit `videoconvert` downconversion.
+pub(super) const VIDEO_APPSINK_CAPS_P010: &str =
+    "video/x-raw,format=(string){P010_10LE,NV12,BGRA,RGBA}";
+
 /// DRM fourcc `NV12` (8-bit 4:2:0 biplanar Y + interleaved CbCr).
 pub(crate) const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 /// DRM fourcc `P010` (10-bit 4:2:0 biplanar left-aligned in `u16`).
@@ -67,16 +72,19 @@ pub(super) struct DrmFormatCaps {
 
 /// Builds the GStreamer `appsink` caps string for Linux video playback.
 ///
+/// `GstVideoMeta` support is advertised via a `GST_QUERY_ALLOCATION` pad probe on `appsink`'s
+/// sink pad rather than as a caps feature (VA-API decoders such as `vah265dec` do not list
+/// `meta:GstVideoMeta` in their caps features).
+///
 /// - When `!allow_dmabuf` or `import_formats` contains no explicit supported video `(fourcc,
-///   modifier)` pairs (for example headless `StillDecoder`, software renderer, or a Vulkan device
-///   without `VK_EXT_external_memory_dma_buf`), returns [`VIDEO_APPSINK_CAPS`] (system memory).
+///   modifier)` pairs, returns [`VIDEO_APPSINK_CAPS`] (system memory).
 /// - Otherwise emits:
 ///   1. GStreamer 1.24+ explicit-modifier `video/x-raw(memory:DMABuf),format=(string)DMA_DRM,drm-format=(string){...}`
 ///      (formatting `DRM_FORMAT_MOD_LINEAR` as `<FOURCC>` and non-linear explicit modifiers as
 ///      `<FOURCC>:0x<16-hex-modifier>`, strictly excluding `DRM_FORMAT_MOD_INVALID`);
 ///   2. Legacy linear `video/x-raw(memory:DMABuf),format=(string){...}` when at least one video
 ///      fourcc supports `DRM_FORMAT_MOD_LINEAR`;
-///   3. System-memory fallback `; video/x-raw,format=(string){NV12,BGRA,RGBA}`.
+///   3. System-memory fallback (`P010_10LE` included when `import_formats` carries `DRM_FORMAT_P010`).
 pub(crate) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bool) -> String {
     if !allow_dmabuf || import_formats.is_empty() {
         return VIDEO_APPSINK_CAPS.to_owned();
@@ -84,6 +92,9 @@ pub(crate) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bo
 
     let mut drm_entries: Vec<String> = Vec::new();
     let mut legacy_linear: Vec<&'static str> = Vec::new();
+    let has_p010 = import_formats
+        .iter()
+        .any(|&(f, m)| f == DRM_FORMAT_P010 && m != DRM_FORMAT_MOD_INVALID);
 
     for &(fourcc, drm_tag, gst_legacy) in VIDEO_DRM_FORMATS {
         for &(cand_fourcc, modifier) in import_formats {
@@ -109,16 +120,20 @@ pub(crate) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bo
     }
 
     let mut out = format!(
-        "video/x-raw(memory:DMABuf,meta:GstVideoMeta),format=(string)DMA_DRM,drm-format=(string){{{}}}",
+        "video/x-raw(memory:DMABuf),format=(string)DMA_DRM,drm-format=(string){{{}}}",
         drm_entries.join(","),
     );
     if !legacy_linear.is_empty() {
-        out.push_str("; video/x-raw(memory:DMABuf,meta:GstVideoMeta),format=(string){");
+        out.push_str("; video/x-raw(memory:DMABuf),format=(string){");
         out.push_str(&legacy_linear.join(","));
         out.push('}');
     }
     out.push_str("; ");
-    out.push_str(VIDEO_APPSINK_CAPS);
+    out.push_str(if has_p010 {
+        VIDEO_APPSINK_CAPS_P010
+    } else {
+        VIDEO_APPSINK_CAPS
+    });
     out
 }
 

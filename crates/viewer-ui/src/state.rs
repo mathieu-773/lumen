@@ -257,6 +257,7 @@ pub struct ZoomPanState {
     pub pan_x: f32,
     pub pan_y: f32,
     pub loupe_active: bool,
+    pub loupe_started_at: f64,
     pub cursor_x: f32,
     pub cursor_y: f32,
     pub pointer_x: f32,
@@ -265,10 +266,10 @@ pub struct ZoomPanState {
     pub device_scale: f32,
     pub canvas_w: f32,
     pub canvas_h: f32,
+    pub content_aspect: f32,
     pub dragging: bool,
-    pub last_drag_t: Option<std::time::Instant>,
-    pub last_drag_xy: [f32; 2],
-    pub drag_vel: [f32; 2],
+    pub coast_vel: [f32; 2],
+    pub coast_last_t: Option<f64>,
 }
 
 impl Default for ZoomPanState {
@@ -278,6 +279,7 @@ impl Default for ZoomPanState {
             pan_x: 0.0,
             pan_y: 0.0,
             loupe_active: false,
+            loupe_started_at: 0.0,
             cursor_x: 0.5,
             cursor_y: 0.5,
             pointer_x: 0.0,
@@ -286,10 +288,10 @@ impl Default for ZoomPanState {
             device_scale: 1.0,
             canvas_w: 960.0,
             canvas_h: 720.0,
+            content_aspect: 4.0 / 3.0,
             dragging: false,
-            last_drag_t: None,
-            last_drag_xy: [0.0, 0.0],
-            drag_vel: [0.0, 0.0],
+            coast_vel: [0.0, 0.0],
+            coast_last_t: None,
         }
     }
 }
@@ -301,56 +303,73 @@ impl ZoomPanState {
         self.pan_y = 0.0;
         self.loupe_active = false;
         self.dragging = false;
-        self.last_drag_t = None;
-        self.last_drag_xy = [0.0, 0.0];
-        self.drag_vel = [0.0, 0.0];
+        self.stop_coast();
     }
 
-    pub fn note_drag_start(&mut self, x: f32, y: f32) {
-        self.dragging = true;
-        self.last_drag_t = Some(std::time::Instant::now());
-        self.last_drag_xy = [x, y];
-        self.drag_vel = [0.0, 0.0];
+    pub fn stop_coast(&mut self) {
+        self.coast_vel = [0.0, 0.0];
+        self.coast_last_t = None;
     }
 
-    pub fn note_drag_move(&mut self, x: f32, y: f32) {
-        let now = std::time::Instant::now();
-        if let Some(prev_t) = self.last_drag_t {
-            let dt = now.duration_since(prev_t).as_secs_f32();
-            if (0.001..=0.15).contains(&dt) {
-                let vx = (x - self.last_drag_xy[0]) / dt;
-                let vy = (y - self.last_drag_xy[1]) / dt;
-                self.drag_vel[0] = self.drag_vel[0] * 0.45 + vx * 0.55;
-                self.drag_vel[1] = self.drag_vel[1] * 0.45 + vy * 0.55;
-                self.last_drag_t = Some(now);
-                self.last_drag_xy = [x, y];
-            } else if dt > 0.15 {
-                self.drag_vel = [0.0, 0.0];
-                self.last_drag_t = Some(now);
-                self.last_drag_xy = [x, y];
-            }
-        } else {
-            self.last_drag_t = Some(now);
-            self.last_drag_xy = [x, y];
-        }
+    pub fn is_coasting(&self) -> bool {
+        self.scale > 1.01 && self.coast_vel[0].hypot(self.coast_vel[1]) >= 18.0
     }
 
-    /// End a pan drag, applying subtle inertial coasting when released faster than 90 px/s.
-    /// Returns `true` when coasting was applied (caller should omit `tx.instant()`).
-    pub fn finish_drag_with_coast(&mut self) -> bool {
+    /// Begin smooth exponential inertial coasting using Rune's drag velocity without jumping on release.
+    pub fn start_coast(&mut self, raw_vel: [f32; 2], now_secs: f64) -> bool {
         self.dragging = false;
-        let vel = self.drag_vel;
-        self.last_drag_t = None;
-        self.drag_vel = [0.0, 0.0];
-        let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
-        if self.scale > 1.01 && speed > 90.0 {
-            self.pan_x += vel[0] * 0.14;
-            self.pan_y += vel[1] * 0.14;
-            self.clamp_pan();
-            true
-        } else {
-            false
+        if self.scale <= 1.01 || !raw_vel[0].is_finite() || !raw_vel[1].is_finite() {
+            self.stop_coast();
+            return false;
         }
+        let speed = raw_vel[0].hypot(raw_vel[1]);
+        if speed < 120.0 {
+            self.stop_coast();
+            return false;
+        }
+        const MAX_COAST_SPEED: f32 = 1400.0;
+        let s = (MAX_COAST_SPEED / speed).min(1.0);
+        self.coast_vel = [raw_vel[0] * s, raw_vel[1] * s];
+        self.coast_last_t = Some(now_secs);
+        true
+    }
+
+    /// Advance inertial coasting to `now_secs`, returning `true` when pan moved visibly.
+    pub fn step_coast(&mut self, now_secs: f64) -> bool {
+        if !self.is_coasting() {
+            self.stop_coast();
+            return false;
+        }
+        const TAU: f32 = 0.11;
+        let prev = self.coast_last_t.unwrap_or(now_secs);
+        let dt = ((now_secs - prev) as f32).clamp(0.0, 0.05);
+        self.coast_last_t = Some(now_secs);
+        if dt <= 1e-5 {
+            return false;
+        }
+        let decay = (-dt / TAU).exp();
+        let travel = TAU * (1.0 - decay);
+        let prev_x = self.pan_x;
+        let prev_y = self.pan_y;
+        let next_x = prev_x + self.coast_vel[0] * travel;
+        let next_y = prev_y + self.coast_vel[1] * travel;
+        let (max_x, max_y) = self.max_pan_for(self.content_aspect);
+        self.pan_x = next_x.clamp(-max_x, max_x);
+        self.pan_y = next_y.clamp(-max_y, max_y);
+        self.coast_vel[0] = if (self.pan_x - next_x).abs() > 0.01 {
+            0.0
+        } else {
+            self.coast_vel[0] * decay
+        };
+        self.coast_vel[1] = if (self.pan_y - next_y).abs() > 0.01 {
+            0.0
+        } else {
+            self.coast_vel[1] * decay
+        };
+        if !self.is_coasting() {
+            self.stop_coast();
+        }
+        (self.pan_x - prev_x).abs() > 0.05 || (self.pan_y - prev_y).abs() > 0.05
     }
 
     pub fn loupe_scale_for(&self, item: Option<&MediaItem>) -> f32 {
@@ -403,7 +422,11 @@ impl ZoomPanState {
             let (tx, ty) = self.effective_loupe_target(aspect_ratio);
             let ox = (self.canvas_w * 0.5 - tx) * (scale - 1.0);
             let oy = (self.canvas_h * 0.5 - ty) * (scale - 1.0);
-            (ox, oy)
+            let [_, _, fit_w, fit_h] =
+                fitted_image_rect(self.canvas_w, self.canvas_h, aspect_ratio);
+            let max_x = ((fit_w * scale - self.canvas_w) * 0.5).max(0.0);
+            let max_y = ((fit_h * scale - self.canvas_h) * 0.5).max(0.0);
+            (ox.clamp(-max_x, max_x), oy.clamp(-max_y, max_y))
         } else {
             (self.pan_x, self.pan_y)
         }
@@ -411,7 +434,17 @@ impl ZoomPanState {
 
     #[allow(dead_code)]
     pub fn effective_pan(&self) -> (f32, f32) {
-        self.effective_pan_for(4.0 / 3.0, self.effective_scale())
+        self.effective_pan_for(self.content_aspect, self.effective_scale())
+    }
+
+    pub fn max_pan_for(&self, aspect_ratio: f32) -> (f32, f32) {
+        if self.scale <= 1.01 {
+            return (0.0, 0.0);
+        }
+        let [_, _, fit_w, fit_h] = fitted_image_rect(self.canvas_w, self.canvas_h, aspect_ratio);
+        let max_x = ((fit_w * self.scale - self.canvas_w) * 0.5).max(0.0);
+        let max_y = ((fit_h * self.scale - self.canvas_h) * 0.5).max(0.0);
+        (max_x, max_y)
     }
 
     pub fn clamp_pan(&mut self) {
@@ -420,8 +453,7 @@ impl ZoomPanState {
             self.pan_y = 0.0;
             return;
         }
-        let max_x = ((self.canvas_w * (self.scale - 1.0)) * 0.55).max(80.0);
-        let max_y = ((self.canvas_h * (self.scale - 1.0)) * 0.55).max(80.0);
+        let (max_x, max_y) = self.max_pan_for(self.content_aspect);
         self.pan_x = self.pan_x.clamp(-max_x, max_x);
         self.pan_y = self.pan_y.clamp(-max_y, max_y);
     }
@@ -430,6 +462,7 @@ impl ZoomPanState {
         if self.scale <= 1.01 {
             return;
         }
+        self.stop_coast();
         self.pan_x += dx;
         self.pan_y += dy;
         self.clamp_pan();
@@ -440,6 +473,7 @@ impl ZoomPanState {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
+        self.stop_coast();
         let old_scale = self.scale.clamp(1.0, 8.0);
         let new_scale = (old_scale * factor).clamp(1.0, 8.0);
         if (new_scale - 1.0).abs() < 0.015 {
@@ -2231,6 +2265,7 @@ impl AppState {
             self.stop_video_player();
             return;
         };
+        self.zoom.content_aspect = item.aspect_ratio();
 
         if item.media_type == MediaType::Video {
             self.loading_full_key = None;
@@ -2777,6 +2812,9 @@ impl AppState {
         }
         self.compare_select_mode = false;
         self.zoom.reset();
+        if let Some(it) = self.item_by_key(&keys[0]) {
+            self.zoom.content_aspect = it.aspect_ratio();
+        }
         self.view_mode = ViewMode::Compare {
             keys,
             focused_pane: 0,
@@ -2809,6 +2847,7 @@ impl AppState {
             return;
         };
         self.zoom.reset();
+        self.zoom.content_aspect = cur.aspect_ratio();
         self.view_mode = ViewMode::Compare {
             keys: vec![cur.media_key, second],
             focused_pane: 0,

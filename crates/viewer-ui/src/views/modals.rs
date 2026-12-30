@@ -291,20 +291,24 @@ pub fn build_modal(s: &AppState) -> Option<El> {
         Modal::CommandPalette => build_command_palette_dialog(s),
     };
 
-    let scrim_pad = if s.modal == Modal::QuickPreview {
-        20.0
-    } else {
-        24.0
-    };
+    let is_qp = s.modal == Modal::QuickPreview;
+    let scrim_pad = if is_qp { 20.0 } else { 24.0 };
+    let mut scrim = el()
+        .key("modal-scrim")
+        .w_full()
+        .h_full()
+        .px(scrim_pad)
+        .py(scrim_pad)
+        .absolute(0.0, 0.0)
+        .center()
+        .fill(theme::bg_scrim());
+    if is_qp {
+        scrim = scrim
+            .transition(rune::Transition::none())
+            .instant_changes();
+    }
     Some(
-        el().key("modal-scrim")
-            .w_full()
-            .h_full()
-            .px(scrim_pad)
-            .py(scrim_pad)
-            .absolute(0.0, 0.0)
-            .center()
-            .fill(theme::bg_scrim())
+        scrim
             .on_press(|s: &mut AppState| {
                 s.clear_keyboard_focus();
                 if s.modal == Modal::QuickPreview {
@@ -597,6 +601,7 @@ fn build_quick_preview_dialog(s: &AppState) -> El {
         .key("quick-preview-modal")
         .w(card_w)
         .h(card_h)
+        .frame_motion(rune::Anim::INSTANT)
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(theme::bg_surface())

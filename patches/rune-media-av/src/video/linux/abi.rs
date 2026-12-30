@@ -54,6 +54,12 @@ pub(super) const GST_ITERATOR_DONE: c_int = 0;
 pub(super) const GST_ITERATOR_OK: c_int = 1;
 pub(super) const GST_ITERATOR_RESYNC: c_int = 2;
 
+// `GstPadProbeType` / `GstPadProbeReturn` (`<gst/gstpad.h>`) and `GstQueryType` (`<gst/gstquery.h>`),
+// verified against GStreamer 1.28.2 headers on Ubuntu 26.04.
+pub(super) const GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM: c_uint = 0x200;
+pub(super) const GST_PAD_PROBE_OK: c_int = 1;
+pub(super) const GST_QUERY_ALLOCATION: c_int = 35846;
+
 /// `GstState` values (`<gst/gstelement.h>`).
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +240,36 @@ pub(super) struct GstVideoMeta {
     pub(super) stride: [c_int; 4],
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+pub(super) struct GstPadProbeInfo {
+    pub(super) probe_type: c_uint,
+    pub(super) id: c_ulong,
+    pub(super) data: *mut c_void,
+    pub(super) offset: u64,
+    pub(super) size: c_uint,
+    pub(super) gst_reserved: [*mut c_void; 4],
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+pub(super) struct GstQuery {
+    pub(super) mini_object: GstMiniObject,
+    pub(super) query_type: c_int,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<GstPadProbeInfo>() == 72);
+    assert!(std::mem::offset_of!(GstPadProbeInfo, probe_type) == 0);
+    assert!(std::mem::offset_of!(GstPadProbeInfo, id) == 8);
+    assert!(std::mem::offset_of!(GstPadProbeInfo, data) == 16);
+    assert!(std::mem::offset_of!(GstPadProbeInfo, offset) == 24);
+    assert!(std::mem::offset_of!(GstPadProbeInfo, size) == 32);
+    assert!(size_of::<GstMiniObject>() == 64);
+    assert!(std::mem::offset_of!(GstQuery, query_type) == 64);
+};
+
 /// Resolved runtime function table across GLib, GObject, GStreamer, `gstapp`, and `gstvideo`.
 #[derive(Clone, Copy)]
 pub(crate) struct GstApi {
@@ -372,6 +408,17 @@ pub(crate) struct GstApi {
     pub(super) gst_event_new_reconfigure: Option<unsafe extern "C" fn() -> *mut c_void>,
     pub(super) gst_pad_push_event:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_pad_add_probe: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            c_uint,
+            unsafe extern "C" fn(*mut c_void, *mut GstPadProbeInfo, *mut c_void) -> c_int,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_ulong,
+    >,
+    pub(super) gst_query_add_allocation_meta:
+        Option<unsafe extern "C" fn(*mut c_void, usize, *const c_void)>,
 
     // libgstapp-1.0.so.0
     pub(super) gst_app_sink_set_caps: unsafe extern "C" fn(*mut c_void, *const c_void),
@@ -404,7 +451,7 @@ impl GstApi {
     }
 
     /// Whether all optional GStreamer dmabuf inspection symbols (`libgstallocators-1.0.so.0`,
-    /// `libgstvideo-1.0.so.0`, and buffer/caps feature queries) loaded cleanly.
+    /// `libgstvideo-1.0.so.0`, allocation-query probe, and buffer/caps feature queries) loaded cleanly.
     pub(crate) fn supports_dmabuf(&self) -> bool {
         self.gst_is_dmabuf_memory.is_some()
             && self.gst_dmabuf_memory_get_fd.is_some()
@@ -415,6 +462,9 @@ impl GstApi {
             && self.gst_caps_get_features.is_some()
             && self.gst_caps_features_contains.is_some()
             && self.gst_video_meta_api_get_type.is_some()
+            && self.gst_element_get_static_pad.is_some()
+            && self.gst_pad_add_probe.is_some()
+            && self.gst_query_add_allocation_meta.is_some()
     }
 }
 
@@ -581,6 +631,8 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_element_get_static_pad: dlsym_opt(gst, c"gst_element_get_static_pad"),
             gst_event_new_reconfigure: dlsym_opt(gst, c"gst_event_new_reconfigure"),
             gst_pad_push_event: dlsym_opt(gst, c"gst_pad_push_event"),
+            gst_pad_add_probe: dlsym_opt(gst, c"gst_pad_add_probe"),
+            gst_query_add_allocation_meta: dlsym_opt(gst, c"gst_query_add_allocation_meta"),
 
             gst_app_sink_set_caps: dlsym_fn(gstapp, c"gst_app_sink_set_caps")?,
             gst_app_sink_set_drop: dlsym_fn(gstapp, c"gst_app_sink_set_drop")?,

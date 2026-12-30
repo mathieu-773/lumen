@@ -511,7 +511,9 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if !s.zoom.loupe_active {
+            s.zoom.stop_coast();
             s.zoom.loupe_active = true;
+            s.zoom.loupe_started_at = s.clock_secs;
             s.request_full_res_1to1_if_zoomed();
         }
         return true;

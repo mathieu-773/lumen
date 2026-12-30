@@ -6,8 +6,9 @@ use crate::native_surface::linux::{
 };
 use crate::video::linux::abi::{
     G_SIGNAL_TYPE_STATIC_SCOPE, G_TYPE_BOOLEAN, G_TYPE_INT, GST_ITERATOR_OK, GST_ITERATOR_RESYNC,
+    GST_PAD_PROBE_OK, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, GST_QUERY_ALLOCATION,
     GST_STREAM_TYPE_AUDIO, GST_STREAM_TYPE_VIDEO, GSignalQuery, GTypeClass, GTypeInstance, GValue,
-    GValueArray, GstApi, GstVideoMeta,
+    GValueArray, GstApi, GstPadProbeInfo, GstQuery, GstVideoMeta,
 };
 use crate::video::linux::caps::{
     DrmFormatCaps, NegotiatedCaps, VIDEO_APPSINK_CAPS, should_continue_autoplug_video_only,
@@ -751,4 +752,97 @@ unsafe extern "C" fn on_select_stream(
         select_stream_decision_video_only(stream_type, GST_STREAM_TYPE_AUDIO, GST_STREAM_TYPE_VIDEO)
     }))
     .unwrap_or(-1)
+}
+
+struct VideoMetaProbeCtx {
+    api: GstApi,
+}
+
+unsafe extern "C" fn drop_boxed_destroy<T>(data: *mut c_void) {
+    if !data.is_null() {
+        // SAFETY: `data` was allocated with `Box::into_raw` and GLib invokes `GDestroyNotify` once.
+        drop(unsafe { Box::from_raw(data.cast::<T>()) });
+    }
+}
+
+unsafe extern "C" fn on_appsink_query_downstream(
+    _pad: *mut c_void,
+    info: *mut GstPadProbeInfo,
+    user_data: *mut c_void,
+) -> c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if info.is_null() || user_data.is_null() {
+            return GST_PAD_PROBE_OK;
+        }
+        // SAFETY: `user_data` points to a live `VideoMetaProbeCtx` owned by the pad probe.
+        let ctx = unsafe { &*user_data.cast::<VideoMetaProbeCtx>() };
+        // SAFETY: `info` is a live `GstPadProbeInfo*` for `GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM`,
+        // so `(*info).data` is a borrowed `GstQuery*` when non-null.
+        let query = unsafe { (*info).data };
+        if query.is_null() {
+            return GST_PAD_PROBE_OK;
+        }
+        // SAFETY: `GstQuery` starts with `GstMiniObject` followed by `GstQueryType` (`c_int`).
+        let qtype = unsafe { (*(query as *const GstQuery)).query_type };
+        if qtype == GST_QUERY_ALLOCATION {
+            if let (Some(get_video_meta_type), Some(add_alloc_meta)) = (
+                ctx.api.gst_video_meta_api_get_type,
+                ctx.api.gst_query_add_allocation_meta,
+            ) {
+                // SAFETY: `query` is a live writable `GST_QUERY_ALLOCATION` query inside the
+                // downstream query probe; NULL params advertise default `GstVideoMeta` support.
+                unsafe {
+                    let api_type = get_video_meta_type();
+                    if api_type != 0 {
+                        add_alloc_meta(query, api_type, ptr::null());
+                    }
+                }
+            }
+        }
+        GST_PAD_PROBE_OK
+    }))
+    .unwrap_or(GST_PAD_PROBE_OK)
+}
+
+/// Installs a downstream `GST_QUERY_ALLOCATION` pad probe on `appsink`'s `"sink"` pad so VA-API
+/// decoders (e.g. `vah265dec`) see mandatory `GST_VIDEO_META_API_TYPE` support and negotiate
+/// zero-copy `memory:DMABuf` buffers directly.
+pub(super) fn install_appsink_video_meta_allocation_probe(
+    api: GstApi,
+    sink_ptr: *mut c_void,
+) -> bool {
+    if sink_ptr.is_null() {
+        return false;
+    }
+    let (Some(get_static_pad), Some(add_probe), Some(_add_alloc_meta), Some(_meta_type)) = (
+        api.gst_element_get_static_pad,
+        api.gst_pad_add_probe,
+        api.gst_query_add_allocation_meta,
+        api.gst_video_meta_api_get_type,
+    ) else {
+        return false;
+    };
+    // SAFETY: `sink_ptr` is a live `GstAppSink*`; `"sink"` is its static sink pad (transfer-full).
+    let pad = unsafe { get_static_pad(sink_ptr, c"sink".as_ptr()) };
+    if pad.is_null() {
+        return false;
+    }
+    let ctx = Box::into_raw(Box::new(VideoMetaProbeCtx { api }));
+    // SAFETY: `pad` is a live `GstPad*`; GLib takes ownership of `ctx` via `drop_boxed_destroy`.
+    let id = unsafe {
+        add_probe(
+            pad,
+            GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM,
+            on_appsink_query_downstream,
+            ctx.cast::<c_void>(),
+            Some(drop_boxed_destroy::<VideoMetaProbeCtx>),
+        )
+    };
+    if id == 0 {
+        // SAFETY: `gst_pad_add_probe` failed so GLib will not invoke `drop_boxed_destroy`.
+        drop(unsafe { Box::from_raw(ctx) });
+    }
+    // SAFETY: `pad` holds one owned reference from `gst_element_get_static_pad`.
+    unsafe { (api.gst_object_unref)(pad) };
+    id != 0
 }

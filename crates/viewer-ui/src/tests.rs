@@ -1166,6 +1166,7 @@ fn wheel_zoom_matches_loupe_direction_and_drag_coasts() {
     let mut z = crate::state::ZoomPanState::default();
     z.canvas_w = 1000.0;
     z.canvas_h = 800.0;
+    z.content_aspect = 1.5;
 
     // Positive dy zooms IN (matches GNOME Loupe).
     z.zoom_by_wheel(1.0, false, 500.0, 400.0);
@@ -1179,20 +1180,79 @@ fn wheel_zoom_matches_loupe_direction_and_drag_coasts() {
     z.zoom_by_wheel(25.0, true, 500.0, 400.0);
     assert!(z.scale > 1.1, "expected precise dy > 0 to zoom in, got {}", z.scale);
 
-    // Inertial drag coasting.
-    z.scale = 3.0;
+    // Synchronized cursor-fixed zoom invariant: zooming around (px, py) keeps image point fixed.
+    z.reset();
+    let px = 720.0;
+    let py = 260.0;
+    let qx = px - z.canvas_w * 0.5;
+    let qy = py - z.canvas_h * 0.5;
+    z.zoom_at(2.4, px, py);
+    // At any normalized progress u in [0, 1] along identical scale & offset springs:
+    for u in [0.0f32, 0.25, 0.5, 0.8, 1.0] {
+        let su = 1.0 + (z.scale - 1.0) * u;
+        let oxu = z.pan_x * u;
+        let oyu = z.pan_y * u;
+        let screen_x = z.canvas_w * 0.5 + oxu + su * qx;
+        let screen_y = z.canvas_h * 0.5 + oyu + su * qy;
+        assert!(
+            (screen_x - px).abs() < 0.05 && (screen_y - py).abs() < 0.05,
+            "cursor drift at u={u}: ({screen_x}, {screen_y}) != ({px}, {py})"
+        );
+    }
+
+    // Time-stepped inertial coasting: 0 px jump on release, capped velocity against 10,000 px/s spikes.
+    z.scale = 4.0;
     z.pan_x = 0.0;
     z.pan_y = 0.0;
     z.dragging = true;
-    z.drag_vel = [500.0, 0.0];
-    let coasted = z.finish_drag_with_coast();
-    assert!(coasted, "expected fast release to apply inertial coast");
+    assert!(z.start_coast([10_000.0, 0.0], 1.0));
     assert!(!z.dragging);
-    assert!(z.pan_x > 50.0, "expected coast offset along +x, got {}", z.pan_x);
+    assert_eq!(z.pan_x, 0.0, "start_coast must not jump on release");
+    let mut t = 1.0;
+    for _ in 0..80 {
+        t += 0.008;
+        let _ = z.step_coast(t);
+    }
+    assert!(
+        z.pan_x > 50.0 && z.pan_x <= 160.0,
+        "expected capped smooth glide <= 160 px, got {}",
+        z.pan_x
+    );
+    assert!(!z.is_coasting());
+
+    // Mid-coast stop halts cleanly with zero jump.
+    z.pan_x = 0.0;
+    assert!(z.start_coast([800.0, 0.0], 2.0));
+    assert!(z.step_coast(2.016));
+    let paused_x = z.pan_x;
+    z.stop_coast();
+    assert!(!z.is_coasting());
+    assert_eq!(z.pan_x, paused_x);
+
+    // Edge hit zeroes velocity along clamped axis.
+    let (max_x, _) = z.max_pan_for(1.5);
+    z.pan_x = max_x - 2.0;
+    assert!(z.start_coast([1200.0, 0.0], 3.0));
+    assert!(z.step_coast(3.016));
+    assert!((z.pan_x - max_x).abs() < 0.01);
+    assert_eq!(z.coast_vel[0], 0.0);
 
     // Slow release does not coast.
-    z.drag_vel = [20.0, 10.0];
-    assert!(!z.finish_drag_with_coast());
+    assert!(!z.start_coast([20.0, 10.0], 4.0));
+}
+
+#[test]
+fn zoom_max_pan_matches_fitted_portrait_and_landscape_bounds() {
+    let mut z = crate::state::ZoomPanState::default();
+    z.canvas_w = 1000.0;
+    z.canvas_h = 800.0;
+    z.scale = 2.0;
+    // Landscape 3:2 -> fits 1000x666.7, scaled 2x -> 2000x1333.3 -> max_x=500, max_y=266.7
+    let (lx, ly) = z.max_pan_for(1.5);
+    assert!((lx - 500.0).abs() < 0.5 && (ly - 266.67).abs() < 1.0, "got ({lx}, {ly})");
+    // Portrait 2:3 -> fits 533.3x800, scaled 2x -> 1066.7x1600 -> max_x=33.3, max_y=400
+    let (px, py) = z.max_pan_for(2.0 / 3.0);
+    assert!((px - 33.33).abs() < 1.0 && (py - 400.0).abs() < 0.5, "got ({px}, {py})");
 }
 
 #[test]

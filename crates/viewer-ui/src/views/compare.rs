@@ -8,6 +8,19 @@ use crate::state::{AppState, ViewMode};
 use crate::theme;
 use crate::views::pillarbox::build_inspector;
 
+fn sync_compare_aspect(s: &mut AppState) {
+    if let ViewMode::Compare {
+        ref keys,
+        focused_pane,
+        ..
+    } = s.view_mode
+    {
+        if let Some(it) = keys.get(focused_pane).and_then(|k| s.item_by_key(k)) {
+            s.zoom.content_aspect = it.aspect_ratio();
+        }
+    }
+}
+
 pub fn build_compare(
     s: &AppState,
     keys: &[MediaKey],
@@ -85,15 +98,9 @@ fn build_pane(
                 .h_full()
                 .pixels_fit(px, SurfaceFit::Fit)
                 .scale(scale)
-                .scale_motion(rune::Anim::new(rune::Curve::tween(
-                    0.14,
-                    rune::Easing::EASE_OUT,
-                )))
+                .scale_motion(crate::views::pillarbox::zoom_spring())
                 .offset(pan_x, pan_y)
-                .offset_motion(rune::Anim::new(rune::Curve::tween(
-                    0.18,
-                    rune::Easing::EASE_OUT,
-                )));
+                .offset_motion(crate::views::pillarbox::zoom_spring());
             if let Some(it) = item {
                 let rot_delta = (it.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
                 if rot_delta != 0 {
@@ -160,33 +167,43 @@ fn build_pane(
             if ev.w > 1.0 && ev.h > 1.0 {
                 s.zoom.canvas_w = ev.w;
                 s.zoom.canvas_h = ev.h;
+                let moved = (ev.x - s.zoom.pointer_x).hypot(ev.y - s.zoom.pointer_y);
                 s.zoom.pointer_x = ev.x;
                 s.zoom.pointer_y = ev.y;
                 s.zoom.pointer_in_canvas = true;
                 s.zoom.cursor_x = (ev.x / ev.w).clamp(0.0, 1.0);
                 s.zoom.cursor_y = (ev.y / ev.h).clamp(0.0, 1.0);
-                if s.zoom.loupe_active {
+                if !s.zoom.loupe_active || moved < 1.0 {
+                    tx.live_only();
+                } else if s.clock_secs - s.zoom.loupe_started_at >= 0.18 {
                     tx.instant();
                 }
             }
         })
         .on_press(move |s: &mut AppState| {
             if let ViewMode::Compare {
-                ref mut focused_pane, ..
+                ref mut focused_pane,
+                ref keys,
+                ..
             } = s.view_mode
             {
                 *focused_pane = pane_idx;
+                if let Some(it) = keys.get(pane_idx).and_then(|k| s.item_by_key(k)) {
+                    s.zoom.content_aspect = it.aspect_ratio();
+                }
             }
         })
         .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, tx| {
             if ev.cancelled {
                 return false;
             }
+            sync_compare_aspect(s);
             s.zoom.zoom_at(1.0 + ev.delta, ev.x, ev.y);
             tx.instant();
             true
         })
         .on_wheel(|s: &mut AppState, ev, tx| {
+            sync_compare_aspect(s);
             if ev.precise && !ev.mods.ctrl && !ev.mods.cmd && s.zoom.scale > 1.01 {
                 s.zoom.pan_by(-ev.dx, -ev.dy);
                 tx.instant();
@@ -200,28 +217,36 @@ fn build_pane(
         })
         .on_drag(|s: &mut AppState, drag, tx| match drag.phase {
             Phase::Down => {
+                s.zoom.stop_coast();
+                sync_compare_aspect(s);
                 if drag.clicks >= 2 {
                     s.zoom.reset();
                     return;
                 }
                 drag.data_xy = [s.zoom.pan_x, s.zoom.pan_y];
                 if s.zoom.scale > 1.01 {
-                    s.zoom.note_drag_start(drag.x, drag.y);
+                    s.zoom.dragging = true;
+                    tx.instant();
                 }
             }
             Phase::Move => {
                 if s.zoom.scale > 1.01 {
+                    s.zoom.stop_coast();
+                    sync_compare_aspect(s);
                     s.zoom.pan_x = drag.data_xy[0] + drag.dx;
                     s.zoom.pan_y = drag.data_xy[1] + drag.dy;
                     s.zoom.clamp_pan();
-                    s.zoom.note_drag_move(drag.x, drag.y);
                     tx.instant();
                 }
             }
             Phase::Up => {
-                if !s.zoom.finish_drag_with_coast() {
-                    tx.instant();
+                if drag.cancelled {
+                    s.zoom.dragging = false;
+                    s.zoom.stop_coast();
+                } else if s.zoom.start_coast(drag.velocity, s.clock_secs) {
+                    tx.wake_after(std::time::Duration::from_millis(8));
                 }
+                tx.instant();
             }
         })
         .child(media_el);
