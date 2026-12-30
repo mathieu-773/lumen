@@ -656,11 +656,12 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
                 .child(
                     theme::interactive_surface(
                         el().key("btn-video-play")
-                            .px(9.0)
+                            .w(72.0)
                             .py(5.0)
                             .radius(6.0)
                             .fill(theme::bg_elevated())
-                            .border(1.0, theme::border_subtle()),
+                            .border(1.0, theme::border_subtle())
+                            .frame_motion(rune::Anim::INSTANT),
                         theme::bg_hover(),
                         theme::bg_pressed(),
                     )
@@ -670,8 +671,10 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
                     })
                     .child(
                         row()
+                            .w_full()
                             .gap(5.0)
                             .items_center()
+                            .justify_center()
                             .child(icons::svg(play_icon, 13.0, theme::text_primary()))
                             .child(
                                 text(if is_playing { "Pause" } else { "Play" })
@@ -739,8 +742,10 @@ fn build_video_scrub_bar(s: &AppState, item: &MediaItem) -> El {
                 )
                 .child(
                     text(time_label)
+                        .min_w(88.0)
                         .font(theme::small_style())
-                        .color(theme::text_secondary()),
+                        .color(theme::text_secondary())
+                        .frame_motion(rune::Anim::INSTANT),
                 )
                 .child(
                     theme::interactive_surface(
