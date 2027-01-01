@@ -15,7 +15,7 @@ use crate::state::{AppState, Modal, PillarboxFocusRegion};
 use crate::theme;
 
 const FILMSTRIP_W: f32 = 128.0;
-const INSPECTOR_W: f32 = 292.0;
+const INSPECTOR_W: f32 = 316.0;
 const FILM_ROW_H: f32 = 96.0;
 
 pub fn build_pillarbox(s: &AppState) -> El {
@@ -338,9 +338,9 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                 .scale_motion(zoom_spring())
                 .offset(pan_x, pan_y)
                 .offset_motion(zoom_spring());
-            let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
-            if rot_delta != 0 {
-                m = m.rotate((rot_delta as f32).to_radians());
+            let rot_delta = s.visual_rotation_for(item) - baked_rot as f32;
+            if rot_delta.abs() > 0.01 {
+                m = m.rotate(rot_delta.to_radians());
             }
             m
         } else {
@@ -366,9 +366,9 @@ fn build_canvas(s: &AppState, item: &MediaItem) -> El {
                     .scale_motion(zoom_spring())
                     .offset(pan_x, pan_y)
                     .offset_motion(zoom_spring());
-                let rot_delta = (item.rotation_deg as i32 - baked_rot as i32).rem_euclid(360);
-                if rot_delta != 0 {
-                    m = m.rotate((rot_delta as f32).to_radians());
+                let rot_delta = s.visual_rotation_for(item) - baked_rot as f32;
+                if rot_delta.abs() > 0.01 {
+                    m = m.rotate(rot_delta.to_radians());
                 }
                 m
             }
@@ -1020,42 +1020,29 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         );
     }
 
-    let mut row1 = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(stars_row)
-        .child(el().grow(1.0));
-    if item.rotation_deg != 0 {
-        row1 = row1.child(
-            theme::interactive_surface(
-                el().key("insp-reset-rotate")
-                    .px(7.0)
-                    .py(3.5)
-                    .radius(5.0)
-                    .fill(theme::bg_elevated())
-                    .border(1.0, theme::border_subtle()),
-                theme::bg_hover(),
-                theme::bg_pressed(),
-            )
-            .on_press(|s: &mut AppState| {
-                s.clear_keyboard_focus();
-                s.reset_rotation_active();
-            })
-            .child(
-                text("Reset")
-                    .font(theme::small_style())
-                    .color(theme::accent_bright()),
-            ),
-        );
-    }
+    // Interactive culling controls:
+    // Row 1: Stars (no count) + Favorite (written out)
+    // Row 2: Equal-height, full-width Reject / Rotate (split with Reset when rotated) / Refocus
+    let row1 = row().w_full().gap(8.0).items_center().child(stars_row).child(el().grow(1.0));
 
     let fav_key = item.media_key.clone();
     let rej_key = item.media_key.clone();
+    let refocus_key = item.media_key.clone();
     let rot_key = item.media_key.clone();
+    let reset_key = item.media_key.clone();
+    let fav_cap = s
+        .settings
+        .binding_for(KeyAction::ToggleFavorite)
+        .keycap_parts()
+        .join("+");
     let rej_cap = s
         .settings
         .binding_for(KeyAction::ToggleReject)
+        .keycap_parts()
+        .join("+");
+    let refocus_cap = s
+        .settings
+        .binding_for(KeyAction::ToggleRefocus)
         .keycap_parts()
         .join("+");
     let rot_cap = s
@@ -1066,9 +1053,9 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
 
     let fav_btn = theme::interactive_surface(
         el().key("insp-fav")
-            .px(8.0)
-            .py(5.0)
-            .radius(5.0)
+            .h(28.0)
+            .px(10.0)
+            .radius(6.0)
             .fill(if item.is_favorite {
                 Color::srgba_u8(242, 92, 120, 42)
             } else {
@@ -1099,7 +1086,8 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
     })
     .child(
         row()
-            .gap(4.0)
+            .h_full()
+            .gap(5.0)
             .items_center()
             .child(icons::svg(
                 if item.is_favorite {
@@ -1115,21 +1103,25 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
                 },
             ))
             .child(
-                text("Fav")
+                text("Favorite")
                     .font(theme::small_style())
                     .color(if item.is_favorite {
                         theme::heart_coral()
                     } else {
                         theme::text_secondary()
                     }),
-            ),
+            )
+            .child(theme::keycap_inline(&fav_cap)),
     );
+
+    let row1 = row1.child(fav_btn);
 
     let rej_btn = theme::interactive_surface(
         el().key("insp-reject")
+            .grow(1.0)
+            .h(32.0)
             .px(8.0)
-            .py(5.0)
-            .radius(5.0)
+            .radius(6.0)
             .fill(if item.is_rejected {
                 theme::reject_soft()
             } else {
@@ -1160,8 +1152,11 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
     })
     .child(
         row()
+            .w_full()
+            .h_full()
             .gap(4.0)
             .items_center()
+            .justify_center()
             .child(icons::svg(
                 &icons::X_CIRCLE,
                 12.5,
@@ -1183,48 +1178,168 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
             .child(theme::keycap_inline(&rej_cap)),
     );
 
-    let rot_btn = theme::interactive_surface(
-        el().key("insp-rotate")
+    let refocus_amber = Color::srgba_u8(245, 178, 66, 255);
+    let refocus_btn = theme::interactive_surface(
+        el().key("insp-refocus")
+            .grow(1.0)
+            .h(32.0)
             .px(8.0)
-            .py(5.0)
-            .radius(5.0)
-            .fill(theme::bg_elevated())
-            .border(1.0, theme::border_subtle()),
-        theme::bg_hover(),
+            .radius(6.0)
+            .fill(if item.needs_refocus {
+                Color::srgba_u8(245, 178, 66, 40)
+            } else {
+                theme::bg_elevated()
+            })
+            .border(
+                1.0,
+                if item.needs_refocus {
+                    refocus_amber
+                } else {
+                    theme::border_subtle()
+                },
+            ),
+        if item.needs_refocus {
+            Color::srgba_u8(245, 178, 66, 56)
+        } else {
+            theme::bg_hover()
+        },
         theme::bg_pressed(),
     )
     .on_press(move |s: &mut AppState| {
         s.clear_keyboard_focus();
         let cur = s
-            .item_by_key(&rot_key)
-            .map(|i| i.rotation_deg as i32)
-            .unwrap_or(0);
-        s.apply_culling(&rot_key, CullingField::Rotation, ((cur + 90) % 360) as i64);
+            .item_by_key(&refocus_key)
+            .map(|i| i.needs_refocus)
+            .unwrap_or(false);
+        s.apply_culling(&refocus_key, CullingField::NeedsRefocus, (!cur) as i64);
     })
     .child(
         row()
+            .w_full()
+            .h_full()
             .gap(4.0)
             .items_center()
-            .child(icons::svg(&icons::ROTATE_CW, 12.5, theme::text_secondary()))
-            .child(
-                text(if item.rotation_deg > 0 {
-                    format!("{}°", item.rotation_deg)
+            .justify_center()
+            .child(icons::svg(
+                &icons::FOCUS_OFF,
+                12.5,
+                if item.needs_refocus {
+                    refocus_amber
                 } else {
-                    "Rotate".to_string()
-                })
-                .font(theme::small_style())
-                .color(theme::text_secondary()),
+                    theme::text_secondary()
+                },
+            ))
+            .child(
+                text("Refocus")
+                    .font(theme::small_style())
+                    .color(if item.needs_refocus {
+                        refocus_amber
+                    } else {
+                        theme::text_secondary()
+                    }),
             )
-            .child(theme::keycap_inline(&rot_cap)),
+            .child(theme::keycap_inline(&refocus_cap)),
     );
+
+    let rot_btn = if item.rotation_deg > 0 {
+        row()
+            .key("insp-rotate-split")
+            .grow(1.0)
+            .h(32.0)
+            .radius(6.0)
+            .fill(theme::bg_elevated())
+            .border(1.0, theme::border_subtle())
+            .items_center()
+            .child(
+                theme::interactive_subtle(
+                    el().key("insp-rotate")
+                        .grow(1.0)
+                        .h_full()
+                        .px(6.0)
+                        .radius(5.0),
+                )
+                .on_press(move |s: &mut AppState| {
+                    s.clear_keyboard_focus();
+                    let cur = s
+                        .item_by_key(&rot_key)
+                        .map(|i| i.rotation_deg as i32)
+                        .unwrap_or(0);
+                    s.apply_culling(&rot_key, CullingField::Rotation, ((cur + 90) % 360) as i64);
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .h_full()
+                        .gap(3.0)
+                        .items_center()
+                        .justify_center()
+                        .child(icons::svg(&icons::ROTATE_CW, 12.0, theme::text_secondary()))
+                        .child(
+                            text(format!("{}°", item.rotation_deg))
+                                .font(theme::small_style())
+                                .color(theme::text_secondary()),
+                        ),
+                ),
+            )
+            .child(el().w(1.0).h(18.0).fill(Color::srgba_u8(255, 255, 255, 42)))
+            .child(
+                theme::interactive_subtle(
+                    el().key("insp-reset-rotate")
+                        .w(28.0)
+                        .h_full()
+                        .radius(5.0)
+                        .center(),
+                )
+                .on_press(move |s: &mut AppState| {
+                    s.clear_keyboard_focus();
+                    s.apply_culling(&reset_key, CullingField::Rotation, 0);
+                })
+                .child(icons::svg(&icons::REFRESH, 12.5, theme::accent_bright())),
+            )
+    } else {
+        theme::interactive_surface(
+            el().key("insp-rotate")
+                .grow(1.0)
+                .h(32.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(theme::bg_elevated())
+                .border(1.0, theme::border_subtle()),
+            theme::bg_hover(),
+            theme::bg_pressed(),
+        )
+        .on_press(move |s: &mut AppState| {
+            s.clear_keyboard_focus();
+            let cur = s
+                .item_by_key(&rot_key)
+                .map(|i| i.rotation_deg as i32)
+                .unwrap_or(0);
+            s.apply_culling(&rot_key, CullingField::Rotation, ((cur + 90) % 360) as i64);
+        })
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .gap(4.0)
+                .items_center()
+                .justify_center()
+                .child(icons::svg(&icons::ROTATE_CW, 12.5, theme::text_secondary()))
+                .child(
+                    text("Rotate")
+                        .font(theme::small_style())
+                        .color(theme::text_secondary()),
+                )
+                .child(theme::keycap_inline(&rot_cap)),
+        )
+    };
 
     let action_row = row()
         .w_full()
         .gap(6.0)
         .items_center()
-        .child(fav_btn)
         .child(rej_btn)
-        .child(rot_btn);
+        .child(rot_btn)
+        .child(refocus_btn);
 
     let culling_sec = col().gap(8.0).child(row1).child(action_row);
 
@@ -1285,13 +1400,14 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
             .iso
             .map(|i| format!("ISO {i}"))
             .unwrap_or_else(|| "—".to_string());
-        let cs = ex.color_space.clone().unwrap_or_else(|| "—".to_string());
         tech_sec = tech_sec
             .child(kv_row("Focal length", lens, ex.focal_length_mm.is_none()))
             .child(kv_row("Aperture", ap, ex.aperture_f.is_none()))
             .child(kv_row("Shutter", sh, ex.shutter_speed.is_none()))
-            .child(kv_row("ISO", iso, ex.iso.is_none()))
-            .child(kv_row("Color", cs, ex.color_space.is_none()));
+            .child(kv_row("ISO", iso, ex.iso.is_none()));
+        if let Some(ref cs) = ex.color_space {
+            tech_sec = tech_sec.child(kv_row("Color", cs.clone(), false));
+        }
     }
 
     let footer = row()
@@ -1358,7 +1474,9 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
             ),
         );
 
-    let body = col()
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
         .gap(12.0)
         .grow(1.0)
         .selection_group(true)
@@ -1374,6 +1492,31 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         .child(hairline())
         .child(tech_sec);
 
+    if s.settings.labs_rgb_histogram && item.media_type == MediaType::Image {
+        let hist_box = el()
+            .key("insp-rgb-hist")
+            .w_full()
+            .h(72.0)
+            .radius(5.0)
+            .fill(Color::srgba_u8(16, 18, 24, 255))
+            .border(1.0, theme::border_subtle());
+        let hist_el = if let Some(px) = s.rgb_hist_cache.get(&item.media_key) {
+            hist_box.pixels_fit(px, SurfaceFit::Stretch)
+        } else {
+            hist_box
+        };
+        body = body.child(hairline()).child(
+            col()
+                .gap(5.0)
+                .child(
+                    text("RGB Histogram")
+                        .font(theme::small_style())
+                        .color(theme::text_muted()),
+                )
+                .child(hist_el),
+        );
+    }
+
     row()
         .key("inspector-panel")
         .w(INSPECTOR_W)
@@ -1385,12 +1528,15 @@ pub fn build_inspector(s: &AppState, item: &MediaItem) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .h_full()
                 .min_h(0.0)
                 .px(14.0)
                 .py(12.0)
                 .child(
                     col()
+                        .w_full()
+                        .min_w(0.0)
                         .grow(1.0)
                         .min_h(0.0)
                         .scroll(rune::ScrollSpec::default())

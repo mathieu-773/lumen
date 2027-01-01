@@ -66,6 +66,10 @@ pub enum CoreCommand {
         prefetch: Vec<(MediaKey, PathBuf, MediaType, u16, Option<u16>)>,
         direction: NavDirection,
     },
+    /// Decode all 2–4 Compare Mode images in parallel as active full-res frames.
+    RequestCompareFrames {
+        items: Vec<(MediaKey, PathBuf, MediaType, u16, Option<u16>)>,
+    },
     /// Lazy native 1:1 resolution decode requested only when zooming > 1.15x or Hold-`z` Loupe.
     RequestFullRes1to1 {
         key: MediaKey,
@@ -1041,6 +1045,49 @@ impl CoreEngine {
                                         key: pk,
                                         path: pp,
                                         media_type: pt,
+                                    });
+                                }
+                            }
+                            coord_cv.notify_all();
+                        }
+                        CoreCommand::RequestCompareFrames { items } => {
+                            let job_gen = coord_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                            {
+                                let mut rc = coord_rc.lock().unwrap_or_else(|p| p.into_inner());
+                                rc.bump_generation();
+                            }
+                            let mut q = coord_q.lock().unwrap_or_else(|p| p.into_inner());
+                            while let Some(old) = q.active_frame.pop_front() {
+                                if let JobKind::ActiveFrame {
+                                    rotation_deg,
+                                    native_1to1,
+                                    ..
+                                } = old.kind
+                                {
+                                    q.in_flight_full
+                                        .remove(&(old.key, rotation_deg, native_1to1));
+                                }
+                            }
+                            while let Some(old) = q.prefetch_frames.pop_front() {
+                                if let JobKind::PrefetchFrame { rotation_deg, .. } = old.kind {
+                                    q.in_flight_full.remove(&(old.key, rotation_deg, false));
+                                }
+                            }
+                            q.wanted_active = None;
+                            for (key, path, media_type, rotation_deg, exif_orientation) in items {
+                                let flight = (key.clone(), rotation_deg, false);
+                                if !q.in_flight_full.contains(&flight) {
+                                    q.in_flight_full.insert(flight);
+                                    q.active_frame.push_back(DecodeJob {
+                                        generation: job_gen,
+                                        kind: JobKind::ActiveFrame {
+                                            rotation_deg,
+                                            exif_orientation,
+                                            native_1to1: false,
+                                        },
+                                        key,
+                                        path,
+                                        media_type,
                                     });
                                 }
                             }

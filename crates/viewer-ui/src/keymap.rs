@@ -52,6 +52,10 @@ fn dispatch_action(s: &mut AppState, action: KeyAction, tx: &mut Tx) -> bool {
             s.toggle_favorite_active();
             true
         }
+        KeyAction::ToggleRefocus => {
+            s.toggle_refocus_active();
+            true
+        }
         KeyAction::RotateCw => {
             s.rotate_active(90);
             true
@@ -333,6 +337,7 @@ pub fn handle_key_down(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 KeyAction::ToggleFullscreen,
                 KeyAction::ToggleReject,
                 KeyAction::ToggleFavorite,
+                KeyAction::ToggleRefocus,
                 KeyAction::RotateCw,
                 KeyAction::RotateCcw,
                 KeyAction::ToggleMute,

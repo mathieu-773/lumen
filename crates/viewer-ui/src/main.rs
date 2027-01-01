@@ -108,6 +108,15 @@ const SCENES: &[SceneEntry] = &[
         s.active_index = 0; // 4:3 Xiaomi 15 Chongqing HEIC
         s.view_mode = ViewMode::Pillarbox;
     }),
+    ("pillarbox-rotated", |s| {
+        s.load_demo_dataset();
+        s.active_index = 0;
+        if let Some(it) = s.all_items.get_mut(0) {
+            it.rotation_deg = 180;
+            it.is_rejected = true;
+        }
+        s.view_mode = ViewMode::Pillarbox;
+    }),
     ("pillarbox-wide", |s| {
         s.load_demo_dataset();
         s.active_index = 2; // 5120x2400 panorama > 1.65 aspect ratio -> auto-collapse
@@ -202,6 +211,9 @@ fn setup(s: &mut AppState, waker: Waker) {
 
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.poll_events(now);
+    if s.flush_pending_hist(now) {
+        changed = true;
+    }
 
     if s.zoom.is_coasting() {
         if s.zoom.step_coast(now) {
@@ -283,6 +295,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         s.hud_pill.as_ref().map(|h| h.expires_at),
         s.copied_path_until,
         s.copied_log_until,
+        s.pending_hist.as_ref().map(|p| p.2),
         focus_due,
     ]
     .into_iter()
@@ -319,7 +332,7 @@ fn on_window_geometry(s: &mut AppState, geom: WindowGeometry, _tx: &mut Tx) -> b
                 .current_item()
                 .is_some_and(|it| s.should_auto_collapse(it));
             let sidebars_w = if matches!(s.view_mode, ViewMode::Pillarbox) && !auto_collapse {
-                (if show_left { 128.0 } else { 0.0 }) + (if show_right { 292.0 } else { 0.0 })
+                (if show_left { 128.0 } else { 0.0 }) + (if show_right { 316.0 } else { 0.0 })
             } else {
                 0.0
             };

@@ -85,16 +85,25 @@ pub(super) struct DrmFormatCaps {
 ///   2. Legacy linear `video/x-raw(memory:DMABuf),format=(string){...}` when at least one video
 ///      fourcc supports `DRM_FORMAT_MOD_LINEAR`;
 ///   3. System-memory fallback (`P010_10LE` included when `import_formats` carries `DRM_FORMAT_P010`).
+pub(super) fn supports_p010_sysmem(import_formats: &[(u32, u64)]) -> bool {
+    import_formats
+        .iter()
+        .any(|&(f, m)| f == DRM_FORMAT_P010 && m != DRM_FORMAT_MOD_INVALID)
+}
+
 pub(crate) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bool) -> String {
+    let has_p010 = supports_p010_sysmem(import_formats);
     if !allow_dmabuf || import_formats.is_empty() {
-        return VIDEO_APPSINK_CAPS.to_owned();
+        return if has_p010 {
+            VIDEO_APPSINK_CAPS_P010
+        } else {
+            VIDEO_APPSINK_CAPS
+        }
+        .to_owned();
     }
 
     let mut drm_entries: Vec<String> = Vec::new();
     let mut legacy_linear: Vec<&'static str> = Vec::new();
-    let has_p010 = import_formats
-        .iter()
-        .any(|&(f, m)| f == DRM_FORMAT_P010 && m != DRM_FORMAT_MOD_INVALID);
 
     for &(fourcc, drm_tag, gst_legacy) in VIDEO_DRM_FORMATS {
         for &(cand_fourcc, modifier) in import_formats {

@@ -310,6 +310,7 @@ fn external_ssd_remount_preserves_culling_via_media_key() {
         rating: 0,
         is_favorite: false,
         is_rejected: false,
+        needs_refocus: false,
         rotation_deg: 0,
         updated_at_ms: 0,
     };
@@ -378,6 +379,7 @@ fn smart_export_txt_csv_and_xmp() {
             rating: 5,
             is_favorite: true,
             is_rejected: false,
+            needs_refocus: false,
             rotation_deg: 90,
             updated_at_ms: 0,
         },
@@ -400,6 +402,7 @@ fn smart_export_txt_csv_and_xmp() {
             rating: 0,
             is_favorite: false,
             is_rejected: true,
+            needs_refocus: false,
             rotation_deg: 0,
             updated_at_ms: 0,
         },
@@ -443,9 +446,9 @@ fn smart_export_txt_csv_and_xmp() {
     .unwrap();
     let csv = fs::read_to_string(&csv_out).unwrap();
     assert!(csv.starts_with(
-        "path,filename,media_type,local_time,tz_offset,location,rating,is_favorite,is_rejected,rotation_deg\n"
+        "path,filename,media_type,local_time,tz_offset,location,rating,is_favorite,is_rejected,needs_refocus,rotation_deg\n"
     ));
-    assert!(csv.contains("\"Chongqing, CN\",5,1,0,90"));
+    assert!(csv.contains("\"Chongqing, CN\",5,1,0,0,90"));
 
     // XMP alongside originals without confirmation MUST fail
     let err = run_export(
@@ -664,6 +667,7 @@ fn sqlite_batch_upsert_and_folder_query_11k() {
             rating: 0,
             is_favorite: false,
             is_rejected: false,
+            needs_refocus: false,
             rotation_deg: 0,
             updated_at_ms: 0,
         });
@@ -878,6 +882,8 @@ fn video_rotated_4k_hlg_with_audio_scales_and_decodes_audio() {
             "ultrafast",
             "-pix_fmt",
             "yuv420p10le",
+            "-x264-params",
+            "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
             "-color_primaries",
             "bt2020",
             "-color_trc",
@@ -1006,6 +1012,7 @@ fn legacy_video_db_migration_reprobes_missing_rotation_and_transfer() {
             rating: 4,
             is_favorite: false,
             is_rejected: false,
+            needs_refocus: false,
             rotation_deg: 0,
             updated_at_ms: 0,
         };
@@ -1267,6 +1274,7 @@ fn sqlite_geocoder_version_migration_upgrades_legacy_rows() {
             rating: 0,
             is_favorite: false,
             is_rejected: false,
+            needs_refocus: false,
             rotation_deg: 0,
             updated_at_ms: 1_750_000_000_000,
         };
@@ -1332,6 +1340,7 @@ fn effective_dimensions_swaps_exif_jpeg_but_not_heic() {
         rating: 0,
         is_favorite: false,
         is_rejected: false,
+        needs_refocus: false,
         rotation_deg: 0,
         updated_at_ms: 0,
     };

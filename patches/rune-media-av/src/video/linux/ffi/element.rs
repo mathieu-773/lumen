@@ -483,8 +483,8 @@ impl GstElementRef {
         (!ptr.is_null()).then_some(GstSampleRef { api: self.api, ptr })
     }
 
-    pub(in crate::video::linux) fn appsink_downgrade_to_system_memory(&self) {
-        super::dmabuf::appsink_downgrade_to_system_memory(self.api, self.ptr);
+    pub(in crate::video::linux) fn appsink_downgrade_to_system_memory(&self, use_p010: bool) {
+        super::dmabuf::appsink_downgrade_to_system_memory(self.api, self.ptr, use_p010);
     }
 
     pub(in crate::video::linux) fn install_video_meta_allocation_probe(&self) -> bool {

@@ -151,14 +151,24 @@ pub(super) fn try_extract_dmabuf(
     Some(Dmabuf::new(buffer).with_color(caps.color).with_full_range(caps.full_range))
 }
 
-/// Switches a live `appsink` element onto system-memory-only [`VIDEO_APPSINK_CAPS`] and sends an
-/// upstream `GST_EVENT_RECONFIGURE` event on its `"sink"` pad so upstream renegotiates onto linear
+/// Switches a live `appsink` element onto system-memory-only caps ([`VIDEO_APPSINK_CAPS_P010`]
+/// when `use_p010` is `true`, otherwise [`VIDEO_APPSINK_CAPS`]) and sends an upstream
+/// `GST_EVENT_RECONFIGURE` event on its `"sink"` pad so upstream renegotiates onto linear
 /// system-memory buffers without failing playback.
-pub(super) fn appsink_downgrade_to_system_memory(api: GstApi, sink_ptr: *mut c_void) {
+pub(super) fn appsink_downgrade_to_system_memory(
+    api: GstApi,
+    sink_ptr: *mut c_void,
+    use_p010: bool,
+) {
     if sink_ptr.is_null() {
         return;
     }
-    let Ok(c_caps) = CString::new(VIDEO_APPSINK_CAPS) else {
+    let caps = if use_p010 {
+        super::super::caps::VIDEO_APPSINK_CAPS_P010
+    } else {
+        VIDEO_APPSINK_CAPS
+    };
+    let Ok(c_caps) = CString::new(caps) else {
         return;
     };
     // SAFETY: `c_caps` is NUL-terminated; returned `GstCaps*` is owned until unreffed below.

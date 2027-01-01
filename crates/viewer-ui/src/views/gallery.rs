@@ -346,6 +346,7 @@ fn build_filter_bar(s: &AppState) -> El {
     let hide_rej = s.filter.reject == RejectFilter::HideRejected;
     let only_rej = s.filter.reject == RejectFilter::RejectedOnly;
     let favs = s.filter.favorites_only;
+    let refocus = s.filter.refocus_only;
     let unrated = s.filter.unrated_only;
     let r3 = s.filter.min_rating == Some(3);
     let r4 = s.filter.min_rating == Some(4);
@@ -428,6 +429,15 @@ fn build_filter_bar(s: &AppState) -> El {
                             s.request_thumbnails_for_viewport();
                         },
                     ),
+                )
+                .child(
+                    filter_pill("flt-refocus", Some(&icons::FOCUS_OFF), "Refocus", refocus)
+                        .on_press(|s: &mut AppState| {
+                            s.clear_keyboard_focus();
+                            s.filter.refocus_only = !s.filter.refocus_only;
+                            s.rebuild_visible_and_sections();
+                            s.request_thumbnails_for_viewport();
+                        }),
                 )
                 .child(
                     filter_pill("flt-r3", Some(&icons::STAR), "3+", r3).on_press(

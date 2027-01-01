@@ -203,3 +203,10 @@ pub static TERMINAL: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M5 7l5 5-5 5M12 17h7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// Focus-brackets with blurred inner circle and diagonal slash ("subject out of focus / needs refocus").
+pub static FOCUS_OFF: Icon = Icon {
+    name: "lumen-focus-off",
+    view: 24.0,
+    body: r#"<path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-dasharray="2 2"/><path d="M5 5l14 14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#,
+};

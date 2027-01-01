@@ -13,9 +13,9 @@ use viewer_core::logging::global_log_handle;
 use viewer_core::metadata::geocode::ReverseGeocoder;
 use viewer_core::metadata::timestamp::timeline_bucket;
 use viewer_core::model::{
-    AppSettings, CullingField, CullingMutation, ExportFilter, ExportFormat, ExportRequest,
-    FilterState, GridLayoutMode, KeyAction, MediaItem, MediaKey, MediaType, RejectFilter,
-    SortOrder, TimelineGrouping, WindowState, normalize_rotation,
+    AppSettings, CullingField, CullingMutation, DecodedImage, ExportFilter, ExportFormat,
+    ExportRequest, FilterState, GridLayoutMode, KeyAction, MediaItem, MediaKey, MediaType,
+    RejectFilter, SortOrder, TimelineGrouping, WindowState, normalize_rotation,
 };
 use viewer_core::paths::LumenPaths;
 use viewer_core::store::settings::load_settings;
@@ -674,6 +674,12 @@ pub struct AppState {
     pub loading_full_key: Option<MediaKey>,
     pub loading_1to1: bool,
     pub video_pixels: Option<(MediaKey, Pixels)>,
+    pub visual_rot_key: Option<MediaKey>,
+    pub visual_rot_deg: f32,
+    pub rgb_hist_cache: HashMap<MediaKey, Pixels>,
+    pub rgb_hist_lru: VecDeque<MediaKey>,
+    /// Debounced histogram work: `(key, decoded_image, ready_at_secs)`.
+    pub pending_hist: Option<(MediaKey, Arc<DecodedImage>, f64)>,
     pub disk_cache_bytes: u64,
     pub ram_cache_bytes: usize,
     pub is_demo_mode: bool,
@@ -785,6 +791,11 @@ impl AppState {
             loading_full_key: None,
             loading_1to1: false,
             video_pixels: None,
+            visual_rot_key: None,
+            visual_rot_deg: 0.0,
+            rgb_hist_cache: HashMap::new(),
+            rgb_hist_lru: VecDeque::new(),
+            pending_hist: None,
             disk_cache_bytes: 0,
             ram_cache_bytes: 0,
             is_demo_mode: false,
@@ -975,6 +986,12 @@ impl AppState {
                     let px =
                         Pixels::from_shared(image.width, image.height, Arc::clone(&image.rgba));
                     self.insert_full_pixels(key.clone(), rotation_deg, is_native_1to1, px);
+                    if self.settings.labs_rgb_histogram
+                        && self.current_item().is_some_and(|i| i.media_key == key)
+                    {
+                        self.pending_hist =
+                            Some((key.clone(), Arc::clone(&image), self.clock_secs + 0.035));
+                    }
                     if is_native_1to1 {
                         self.native_1to1_key = Some(key.clone());
                         if self.loading_1to1 {
@@ -1038,9 +1055,15 @@ impl AppState {
                     }
                 }
                 CoreEvent::FrameEvicted(key) => {
-                    self.remove_full_pixels(&key);
-                    if self.native_1to1_key.as_ref() == Some(&key) {
-                        self.native_1to1_key = None;
+                    let in_compare = matches!(
+                        &self.view_mode,
+                        ViewMode::Compare { keys, .. } if keys.contains(&key)
+                    );
+                    if !in_compare {
+                        self.remove_full_pixels(&key);
+                        if self.native_1to1_key.as_ref() == Some(&key) {
+                            self.native_1to1_key = None;
+                        }
                     }
                 }
                 CoreEvent::ItemUpdated(updated) => {
@@ -2622,11 +2645,14 @@ impl AppState {
             CullingField::Rating => self.all_items[pos].rating as i64,
             CullingField::Favorite => self.all_items[pos].is_favorite as i64,
             CullingField::Rejected => self.all_items[pos].is_rejected as i64,
+            CullingField::NeedsRefocus => self.all_items[pos].needs_refocus as i64,
             CullingField::Rotation => self.all_items[pos].rotation_deg as i64,
         };
         let norm_new = match field {
             CullingField::Rating => new_value.clamp(0, 5),
-            CullingField::Favorite | CullingField::Rejected => if new_value != 0 { 1 } else { 0 },
+            CullingField::Favorite | CullingField::Rejected | CullingField::NeedsRefocus => {
+                if new_value != 0 { 1 } else { 0 }
+            }
             CullingField::Rotation => normalize_rotation(new_value as i32) as i64,
         };
         if old_value == norm_new {
@@ -2638,7 +2664,19 @@ impl AppState {
             CullingField::Rating => self.all_items[pos].rating = norm_new as u8,
             CullingField::Favorite => self.all_items[pos].is_favorite = norm_new != 0,
             CullingField::Rejected => self.all_items[pos].is_rejected = norm_new != 0,
+            CullingField::NeedsRefocus => self.all_items[pos].needs_refocus = norm_new != 0,
             CullingField::Rotation => {
+                if self.visual_rot_key.as_ref() != Some(key) {
+                    self.visual_rot_key = Some(key.clone());
+                    self.visual_rot_deg = old_value as f32;
+                }
+                let mut delta = (norm_new - old_value) as i32;
+                if delta <= -180 {
+                    delta += 360;
+                } else if delta > 180 {
+                    delta -= 360;
+                }
+                self.visual_rot_deg += delta as f32;
                 self.all_items[pos].rotation_deg = norm_new as u16;
             }
         }
@@ -2690,11 +2728,59 @@ impl AppState {
         }
     }
 
+    pub fn toggle_refocus_active(&mut self) {
+        if let Some(key) = self.active_culling_key() {
+            let cur = self
+                .item_by_key(&key)
+                .map(|i| i.needs_refocus)
+                .unwrap_or(false);
+            self.apply_culling(&key, CullingField::NeedsRefocus, (!cur) as i64);
+        }
+    }
+
+    /// Compute any due debounced RGB histogram overlay (called from `poll`).
+    pub fn flush_pending_hist(&mut self, now: f64) -> bool {
+        if !self.settings.labs_rgb_histogram {
+            self.pending_hist = None;
+            return false;
+        }
+        let due = self
+            .pending_hist
+            .as_ref()
+            .is_some_and(|(_, _, ready_at)| now >= *ready_at);
+        if !due {
+            return false;
+        }
+        let Some((key, image, _)) = self.pending_hist.take() else {
+            return false;
+        };
+        let px = render_rgb_histogram_pixels(&image);
+        if let Some(pos) = self.rgb_hist_lru.iter().position(|k| k == &key) {
+            self.rgb_hist_lru.remove(pos);
+        }
+        self.rgb_hist_lru.push_back(key.clone());
+        self.rgb_hist_cache.insert(key, px);
+        while self.rgb_hist_lru.len() > 32 {
+            if let Some(old) = self.rgb_hist_lru.pop_front() {
+                self.rgb_hist_cache.remove(&old);
+            }
+        }
+        true
+    }
+
     pub fn rotate_active(&mut self, delta_deg: i32) {
         if let Some(key) = self.active_culling_key() {
             let cur = self.item_by_key(&key).map(|i| i.rotation_deg as i32).unwrap_or(0);
             let next = normalize_rotation(cur + delta_deg) as i64;
             self.apply_culling(&key, CullingField::Rotation, next);
+        }
+    }
+
+    pub fn visual_rotation_for(&self, item: &MediaItem) -> f32 {
+        if self.visual_rot_key.as_ref() == Some(&item.media_key) {
+            self.visual_rot_deg
+        } else {
+            item.rotation_deg as f32
         }
     }
 
@@ -2713,6 +2799,7 @@ impl AppState {
                     CullingField::Rating => it.rating = m.old_value.clamp(0, 5) as u8,
                     CullingField::Favorite => it.is_favorite = m.old_value != 0,
                     CullingField::Rejected => it.is_rejected = m.old_value != 0,
+                    CullingField::NeedsRefocus => it.needs_refocus = m.old_value != 0,
                     CullingField::Rotation => it.rotation_deg = normalize_rotation(m.old_value as i32),
                 }
             }
@@ -2731,6 +2818,7 @@ impl AppState {
                     CullingField::Rating => it.rating = m.new_value.clamp(0, 5) as u8,
                     CullingField::Favorite => it.is_favorite = m.new_value != 0,
                     CullingField::Rejected => it.is_rejected = m.new_value != 0,
+                    CullingField::NeedsRefocus => it.needs_refocus = m.new_value != 0,
                     CullingField::Rotation => it.rotation_deg = normalize_rotation(m.new_value as i32),
                 }
             }
@@ -2815,12 +2903,45 @@ impl AppState {
         if let Some(it) = self.item_by_key(&keys[0]) {
             self.zoom.content_aspect = it.aspect_ratio();
         }
+        self.request_compare_frames(&keys);
         self.view_mode = ViewMode::Compare {
             keys,
             focused_pane: 0,
             return_to: ReturnView::Gallery,
             show_inspector: false,
         };
+    }
+
+    fn request_compare_frames(&mut self, keys: &[MediaKey]) {
+        let Some(ref eng) = self.engine else {
+            return;
+        };
+        let items: Vec<(MediaKey, PathBuf, MediaType, u16, Option<u16>)> = keys
+            .iter()
+            .filter_map(|k| {
+                let it = self.item_by_key(k)?;
+                if it.media_type != MediaType::Image {
+                    return None;
+                }
+                let already_decoded = self
+                    .full_pixels
+                    .get(&it.media_key)
+                    .is_some_and(|(rot, _, _)| *rot == it.rotation_deg);
+                if already_decoded {
+                    return None;
+                }
+                Some((
+                    it.media_key.clone(),
+                    it.last_known_path.clone(),
+                    it.media_type,
+                    it.rotation_deg,
+                    it.exif_summary.exif_orientation,
+                ))
+            })
+            .collect();
+        if !items.is_empty() {
+            eng.send(CoreCommand::RequestCompareFrames { items });
+        }
     }
 
     pub fn fast_compare_from_pillarbox(&mut self) {
@@ -2848,8 +2969,10 @@ impl AppState {
         };
         self.zoom.reset();
         self.zoom.content_aspect = cur.aspect_ratio();
+        let keys = vec![cur.media_key, second];
+        self.request_compare_frames(&keys);
         self.view_mode = ViewMode::Compare {
-            keys: vec![cur.media_key, second],
+            keys,
             focused_pane: 0,
             return_to: ReturnView::Pillarbox,
             show_inspector: false,
@@ -3213,4 +3336,91 @@ impl AppState {
             );
         }
     }
+}
+
+/// Computes a strided 256-bin RGB overlay histogram (~512 px max width -> <1 ms CPU) and renders
+/// a crisp `256x68` RGBA bitmap with additive R/G/B overlapping curves and quarter guide lines.
+fn render_rgb_histogram_pixels(img: &DecodedImage) -> Pixels {
+    const W: usize = 256;
+    const H: usize = 68;
+    let mut bins = [[0u32; 256]; 3];
+    let iw = img.width as usize;
+    let ih = img.height as usize;
+    if iw > 0 && ih > 0 && img.rgba.len() >= iw * ih * 4 {
+        let step = (iw / 512).max(1);
+        let mut y = 0usize;
+        while y < ih {
+            let row_off = y * iw * 4;
+            let mut x = 0usize;
+            while x < iw {
+                let i = row_off + x * 4;
+                bins[0][img.rgba[i] as usize] += 1;
+                bins[1][img.rgba[i + 1] as usize] += 1;
+                bins[2][img.rgba[i + 2] as usize] += 1;
+                x += step;
+            }
+            y += step;
+        }
+    }
+
+    // Use 99th-percentile bin ceiling so pure black/white clipping spikes don't crush midtones.
+    let mut all_counts: Vec<u32> = Vec::with_capacity(256 * 3);
+    for ch in &bins {
+        all_counts.extend_from_slice(&ch[1..255]);
+    }
+    all_counts.sort_unstable();
+    let max_bin = all_counts
+        .get((all_counts.len() * 99) / 100)
+        .copied()
+        .unwrap_or(1)
+        .max(1) as f32;
+
+    let mut rgba = vec![0u8; W * H * 4];
+    for x in 0..W {
+        let hr = ((bins[0][x] as f32 / max_bin).clamp(0.0, 1.0) * (H - 4) as f32).round() as usize;
+        let hg = ((bins[1][x] as f32 / max_bin).clamp(0.0, 1.0) * (H - 4) as f32).round() as usize;
+        let hb = ((bins[2][x] as f32 / max_bin).clamp(0.0, 1.0) * (H - 4) as f32).round() as usize;
+        let is_guide = x == 64 || x == 128 || x == 192;
+        for y in 0..H {
+            let from_bottom = H - 1 - y;
+            let mut r: u16 = 16;
+            let mut g: u16 = 18;
+            let mut b: u16 = 24;
+            if is_guide {
+                r += 16;
+                g += 18;
+                b += 22;
+            }
+            if from_bottom < hr {
+                r = r.saturating_add(150);
+                g = g.saturating_add(24);
+                b = b.saturating_add(24);
+            }
+            if from_bottom < hg {
+                r = r.saturating_add(24);
+                g = g.saturating_add(155);
+                b = b.saturating_add(48);
+            }
+            if from_bottom < hb {
+                r = r.saturating_add(36);
+                g = g.saturating_add(85);
+                b = b.saturating_add(175);
+            }
+            if from_bottom == hr && hr > 0 {
+                r = 250;
+            }
+            if from_bottom == hg && hg > 0 {
+                g = 240;
+            }
+            if from_bottom == hb && hb > 0 {
+                b = 255;
+            }
+            let idx = (y * W + x) * 4;
+            rgba[idx] = r.min(255) as u8;
+            rgba[idx + 1] = g.min(255) as u8;
+            rgba[idx + 2] = b.min(255) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    Pixels::from_rgba(W as u32, H as u32, rgba)
 }

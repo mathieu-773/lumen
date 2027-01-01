@@ -76,6 +76,7 @@ pub fn build_media_item(file: &DiscoveredFile, media_key: MediaKey) -> MediaItem
                 rating: 0,
                 is_favorite: false,
                 is_rejected: false,
+                needs_refocus: false,
                 rotation_deg: 0,
                 updated_at_ms: now_ms,
             }
@@ -136,6 +137,7 @@ pub fn build_media_item(file: &DiscoveredFile, media_key: MediaKey) -> MediaItem
                 rating: 0,
                 is_favorite: false,
                 is_rejected: false,
+                needs_refocus: false,
                 rotation_deg: 0,
                 updated_at_ms: now_ms,
             }

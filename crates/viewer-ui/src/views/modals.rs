@@ -948,18 +948,36 @@ fn build_settings_dialog(s: &AppState) -> El {
 
     let group_labs = pref_group(
         "Labs",
-        vec![pref_toggle_row(
-            "set-labs-split-loc",
-            "Subdivide days by location",
-            "Experimental · insert a divider when city-level location changes within a day",
-            s.settings.labs_split_days_by_location,
-            |s| {
-                s.settings.labs_split_days_by_location = !s.settings.labs_split_days_by_location;
-                s.apply_settings();
-                s.rebuild_visible_and_sections();
-                s.request_thumbnails_for_viewport();
-            },
-        )],
+        vec![
+            pref_toggle_row(
+                "set-labs-split-loc",
+                "Subdivide days by location",
+                "Experimental · insert a divider when city-level location changes within a day",
+                s.settings.labs_split_days_by_location,
+                |s| {
+                    s.settings.labs_split_days_by_location = !s.settings.labs_split_days_by_location;
+                    s.apply_settings();
+                    s.rebuild_visible_and_sections();
+                    s.request_thumbnails_for_viewport();
+                },
+            ),
+            pref_toggle_row(
+                "set-labs-rgb-hist",
+                "RGB overlay histogram",
+                "Experimental · show a debounced RGB histogram at the bottom of the inspector",
+                s.settings.labs_rgb_histogram,
+                |s| {
+                    s.settings.labs_rgb_histogram = !s.settings.labs_rgb_histogram;
+                    s.apply_settings();
+                    if s.settings.labs_rgb_histogram {
+                        s.request_active_media();
+                    } else {
+                        s.pending_hist = None;
+                        s.rgb_hist_cache.clear();
+                    }
+                },
+            ),
+        ],
     );
 
     let group_diag = pref_group(
@@ -1756,6 +1774,12 @@ fn build_export_dialog(s: &AppState) -> El {
             "Favorites only",
             ed.filter.favorites_only,
             |s| s.export_dialog.filter.favorites_only = !s.export_dialog.filter.favorites_only,
+        ))
+        .child(setting_toggle(
+            "exp-refocus",
+            "Out of focus (refocus) only",
+            ed.filter.refocus_only,
+            |s| s.export_dialog.filter.refocus_only = !s.export_dialog.filter.refocus_only,
         ))
         .child(setting_toggle(
             "exp-rot",

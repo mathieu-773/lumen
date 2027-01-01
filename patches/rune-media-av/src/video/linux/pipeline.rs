@@ -369,16 +369,18 @@ impl GstPipeline {
     }
 
     /// Disables dmabuf negotiation on this pipeline instance, switches `appsink` to system-memory
-    /// `VIDEO_APPSINK_CAPS`, and pushes upstream `GST_EVENT_RECONFIGURE`. Idempotent.
+    /// caps (keeping `P010_10LE` when supported), and pushes upstream `GST_EVENT_RECONFIGURE`.
+    /// Idempotent.
     pub(super) fn downgrade_dmabuf(&mut self) {
         if self.dmabuf_disabled {
             return;
         }
+        let use_p010 = super::caps::supports_p010_sysmem(&self.import_formats);
         self.dmabuf_disabled = true;
         self.import_formats.clear();
         self.dmabuf_lifecycle.request_downgrade();
         if let Some(sink) = &self.appsink {
-            sink.appsink_downgrade_to_system_memory();
+            sink.appsink_downgrade_to_system_memory(use_p010);
         }
     }
 

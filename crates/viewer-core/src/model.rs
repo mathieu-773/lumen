@@ -172,6 +172,8 @@ pub struct MediaItem {
     pub rating: u8,
     pub is_favorite: bool,
     pub is_rejected: bool,
+    #[serde(default)]
+    pub needs_refocus: bool,
     pub rotation_deg: u16,
     pub updated_at_ms: i64,
 }
@@ -339,6 +341,8 @@ impl DateFilter {
 pub struct FilterState {
     pub reject: RejectFilter,
     pub favorites_only: bool,
+    #[serde(default)]
+    pub refocus_only: bool,
     /// `Some(n)` for `rating >= n` (`1..=5`).
     pub min_rating: Option<u8>,
     pub unrated_only: bool,
@@ -353,6 +357,7 @@ impl FilterState {
     pub fn is_all(&self) -> bool {
         self.reject == RejectFilter::ShowAll
             && !self.favorites_only
+            && !self.refocus_only
             && self.min_rating.is_none()
             && !self.unrated_only
             && !self.date.is_active()
@@ -370,6 +375,9 @@ impl FilterState {
         }
         if self.favorites_only {
             parts.push("Favorites".to_string());
+        }
+        if self.refocus_only {
+            parts.push("Out of Focus".to_string());
         }
         if let Some(n) = self.min_rating {
             parts.push(format!("Rated >= {n}"));
@@ -398,6 +406,9 @@ impl FilterState {
             }
         }
         if self.favorites_only && !item.is_favorite {
+            return false;
+        }
+        if self.refocus_only && !item.needs_refocus {
             return false;
         }
         if let Some(min_r) = self.min_rating {
@@ -479,6 +490,7 @@ pub enum CullingField {
     Rating,
     Favorite,
     Rejected,
+    NeedsRefocus,
     Rotation,
 }
 
@@ -500,6 +512,7 @@ pub enum KeyAction {
     Export,
     ToggleReject,
     ToggleFavorite,
+    ToggleRefocus,
     RotateCw,
     RotateCcw,
     ToggleMute,
@@ -512,13 +525,14 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::ToggleFullscreen,
         Self::ToggleSidebars,
         Self::Compare,
         Self::Export,
         Self::ToggleReject,
         Self::ToggleFavorite,
+        Self::ToggleRefocus,
         Self::RotateCw,
         Self::RotateCcw,
         Self::ToggleMute,
@@ -538,6 +552,7 @@ impl KeyAction {
             Self::Export => "Smart export",
             Self::ToggleReject => "Toggle reject flag",
             Self::ToggleFavorite => "Toggle favorite flag",
+            Self::ToggleRefocus => "Mark out of focus (refocus)",
             Self::RotateCw => "Rotate 90° CW",
             Self::RotateCcw => "Rotate 90° CCW",
             Self::ToggleMute => "Mute / unmute video",
@@ -558,6 +573,7 @@ impl KeyAction {
             Self::Export => KeyBinding::plain("e"),
             Self::ToggleReject => KeyBinding::plain("x"),
             Self::ToggleFavorite => KeyBinding::shift("f"),
+            Self::ToggleRefocus => KeyBinding::plain("u"),
             Self::RotateCw => KeyBinding::plain("r"),
             Self::RotateCcw => KeyBinding::shift("r"),
             Self::ToggleMute => KeyBinding::plain("m"),
@@ -660,6 +676,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub labs_split_days_by_location: bool,
     #[serde(default)]
+    pub labs_rgb_histogram: bool,
+    #[serde(default)]
     pub keybindings: BTreeMap<KeyAction, KeyBinding>,
 }
 
@@ -707,6 +725,7 @@ impl Default for AppSettings {
             muted: false,
             autoplay_videos: true,
             labs_split_days_by_location: false,
+            labs_rgb_histogram: false,
             keybindings: BTreeMap::new(),
         }
     }
@@ -738,6 +757,8 @@ pub struct ExportFilter {
     pub keepers_only: bool,
     pub min_rating: Option<u8>,
     pub favorites_only: bool,
+    #[serde(default)]
+    pub refocus_only: bool,
     pub rotated_only: bool,
     pub respect_date_filter: bool,
     pub date: DateFilter,
@@ -757,6 +778,9 @@ impl ExportFilter {
             }
         }
         if self.favorites_only && !item.is_favorite {
+            return false;
+        }
+        if self.refocus_only && !item.needs_refocus {
             return false;
         }
         if self.rotated_only && item.rotation_deg % 360 == 0 {
@@ -1029,6 +1053,7 @@ mod heic_dim_tests {
             rating: 0,
             is_favorite: false,
             is_rejected: false,
+            needs_refocus: false,
             rotation_deg: rot_deg,
             updated_at_ms: 0,
         }

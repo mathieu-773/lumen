@@ -336,6 +336,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             rating: sp.12,
             is_favorite: sp.13,
             is_rejected: sp.14,
+            needs_refocus: false,
             rotation_deg: sp.15,
             updated_at_ms: sp.5,
         };

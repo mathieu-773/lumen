@@ -55,7 +55,7 @@ pub fn run_export(items: &[MediaItem], req: &ExportRequest) -> Result<ExportSumm
                 }
             }
             let mut out = String::from(
-                "path,filename,media_type,local_time,tz_offset,location,rating,is_favorite,is_rejected,rotation_deg\n",
+                "path,filename,media_type,local_time,tz_offset,location,rating,is_favorite,is_rejected,needs_refocus,rotation_deg\n",
             );
             for item in &selected {
                 let path_str = display_export_path(
@@ -79,6 +79,7 @@ pub fn run_export(items: &[MediaItem], req: &ExportRequest) -> Result<ExportSumm
                     item.rating.to_string(),
                     (item.is_favorite as u8).to_string(),
                     (item.is_rejected as u8).to_string(),
+                    (item.needs_refocus as u8).to_string(),
                     item.rotation_deg.to_string(),
                 ]
                 .join(",");

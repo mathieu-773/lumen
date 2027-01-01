@@ -79,6 +79,7 @@ impl LibraryStore {
                     rating           INTEGER NOT NULL DEFAULT 0,
                     is_favorite      INTEGER NOT NULL DEFAULT 0,
                     is_rejected      INTEGER NOT NULL DEFAULT 0,
+                    needs_refocus    INTEGER NOT NULL DEFAULT 0,
                     rotation_deg     INTEGER NOT NULL DEFAULT 0,
                     updated_at_ms    INTEGER NOT NULL
                 );
@@ -96,6 +97,29 @@ impl LibraryStore {
             .inspect_err(|e| {
                 log_error_event(event_code::STORE_SQLITE_ERROR, &self.db_path, &e.to_string());
             })?;
+        // Safe non-destructive migration for existing libraries lacking `needs_refocus`.
+        let has_needs_refocus = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(media_items)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for c in cols {
+                if c?.eq_ignore_ascii_case("needs_refocus") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_needs_refocus {
+            self.conn
+                .execute(
+                    "ALTER TABLE media_items ADD COLUMN needs_refocus INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .inspect_err(|e| {
+                    log_error_event(event_code::STORE_SQLITE_ERROR, &self.db_path, &e.to_string());
+                })?;
+        }
         Ok(())
     }
 
@@ -114,13 +138,13 @@ impl LibraryStore {
                     captured_utc_ms, timestamp_source, tz_offset_min,
                     camera_make, camera_model, exif_json,
                     gps_lat, gps_lon, location_label,
-                    rating, is_favorite, is_rejected, rotation_deg, updated_at_ms
+                    rating, is_favorite, is_rejected, needs_refocus, rotation_deg, updated_at_ms
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9,
                     ?10, ?11, ?12,
                     ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19, ?20
+                    ?16, ?17, ?18, ?19, ?20, ?21
                 )
                 ON CONFLICT(media_key) DO UPDATE SET
                     last_known_path  = excluded.last_known_path,
@@ -158,6 +182,7 @@ impl LibraryStore {
                     item.rating as i64,
                     item.is_favorite as i64,
                     item.is_rejected as i64,
+                    item.needs_refocus as i64,
                     item.rotation_deg as i64,
                     now_ms,
                 ],
@@ -178,7 +203,7 @@ impl LibraryStore {
                     captured_utc_ms, timestamp_source, tz_offset_min,
                     camera_make, camera_model, exif_json,
                     gps_lat, gps_lon, location_label,
-                    rating, is_favorite, is_rejected, rotation_deg, updated_at_ms
+                    rating, is_favorite, is_rejected, needs_refocus, rotation_deg, updated_at_ms
                  FROM media_items WHERE media_key = ?1",
                 params![key.as_str()],
                 row_to_media_item,
@@ -202,13 +227,13 @@ impl LibraryStore {
                     captured_utc_ms, timestamp_source, tz_offset_min,
                     camera_make, camera_model, exif_json,
                     gps_lat, gps_lon, location_label,
-                    rating, is_favorite, is_rejected, rotation_deg, updated_at_ms
+                    rating, is_favorite, is_rejected, needs_refocus, rotation_deg, updated_at_ms
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9,
                     ?10, ?11, ?12,
                     ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19, ?20
+                    ?16, ?17, ?18, ?19, ?20, ?21
                 )
                 ON CONFLICT(media_key) DO UPDATE SET
                     last_known_path  = excluded.last_known_path,
@@ -250,6 +275,7 @@ impl LibraryStore {
                     item.rating as i64,
                     item.is_favorite as i64,
                     item.is_rejected as i64,
+                    item.needs_refocus as i64,
                     item.rotation_deg as i64,
                     now_ms,
                 ])?;
@@ -263,7 +289,7 @@ impl LibraryStore {
                     captured_utc_ms, timestamp_source, tz_offset_min,
                     camera_make, camera_model, exif_json,
                     gps_lat, gps_lon, location_label,
-                    rating, is_favorite, is_rejected, rotation_deg, updated_at_ms
+                    rating, is_favorite, is_rejected, needs_refocus, rotation_deg, updated_at_ms
                  FROM media_items WHERE media_key = ?1",
             )?;
             for item in items {
@@ -299,7 +325,7 @@ impl LibraryStore {
                 captured_utc_ms, timestamp_source, tz_offset_min,
                 camera_make, camera_model, exif_json,
                 gps_lat, gps_lon, location_label,
-                rating, is_favorite, is_rejected, rotation_deg, updated_at_ms
+                rating, is_favorite, is_rejected, needs_refocus, rotation_deg, updated_at_ms
              FROM media_items
              WHERE last_known_path LIKE ?1 ESCAPE '\\'",
         )?;
@@ -421,6 +447,11 @@ impl LibraryStore {
                 "is_rejected",
                 if raw_value != 0 { 1 } else { 0 },
             ),
+            CullingField::NeedsRefocus => (
+                existing.needs_refocus as i64,
+                "needs_refocus",
+                if raw_value != 0 { 1 } else { 0 },
+            ),
             CullingField::Rotation => (
                 existing.rotation_deg as i64,
                 "rotation_deg",
@@ -457,6 +488,9 @@ impl LibraryStore {
         if filter.favorites_only {
             clauses.push("is_favorite = 1".to_string());
         }
+        if filter.refocus_only {
+            clauses.push("needs_refocus = 1".to_string());
+        }
         if let Some(min_r) = filter.min_rating {
             sql_params.push(rusqlite::types::Value::Integer(min_r as i64));
             clauses.push(format!("rating >= ?{}", sql_params.len()));
@@ -485,7 +519,7 @@ impl LibraryStore {
                 captured_utc_ms, timestamp_source, tz_offset_min,
                 camera_make, camera_model, exif_json,
                 gps_lat, gps_lon, location_label,
-                rating, is_favorite, is_rejected, rotation_deg, updated_at_ms
+                rating, is_favorite, is_rejected, needs_refocus, rotation_deg, updated_at_ms
              FROM media_items
              {where_sql}
              ORDER BY
@@ -614,8 +648,9 @@ fn row_to_media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
     let rating: i64 = row.get(15)?;
     let is_favorite: i64 = row.get(16)?;
     let is_rejected: i64 = row.get(17)?;
-    let rotation_deg: i64 = row.get(18)?;
-    let updated_at_ms: i64 = row.get(19)?;
+    let needs_refocus: i64 = row.get(18)?;
+    let rotation_deg: i64 = row.get(19)?;
+    let updated_at_ms: i64 = row.get(20)?;
 
     let exif_summary: ExifSummary = exif_json
         .as_deref()
@@ -641,6 +676,7 @@ fn row_to_media_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
         rating: rating.clamp(0, 5) as u8,
         is_favorite: is_favorite != 0,
         is_rejected: is_rejected != 0,
+        needs_refocus: needs_refocus != 0,
         rotation_deg: normalize_rotation(rotation_deg as i32),
         updated_at_ms,
     })
