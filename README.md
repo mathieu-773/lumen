@@ -1,104 +1,125 @@
 # Lumen
 
-Fast, keyboard-first, non-destructive photo and video viewer for Linux (targeting **Ubuntu 26.04 LTS**, Wayland primary / X11 fallback).
+A fast, keyboard-first, non-destructive photo and video viewer for Linux (Ubuntu 26.04 LTS, Wayland and X11).
 
-Built in Rust with **Rune** (`anomalyco/rune`, `wgpu`/Vulkan), SQLite (WAL mode), `libheif`, `ffmpeg` (VA-API), `libplacebo`, `lcms2`, `tzf-rs`, and an embedded GeoNames `cities5000` reverse-geocoding index.
+Lumen opens large camera folders quickly, never modifies or deletes your originals, and lets you cull, rate, compare, rotate, and export selections without waiting on a slow library import.
 
-## Core Principles
+![Lumen viewer showing a photo with filmstrip and inspector](docs/screenshots/pillarbox.png)
 
-- **Native & Snappy:** Compiled Rust binary, GPU rendering, directional frame prefetch (`-2 / +5` forward, `-5 / +2` backward), and instant folder reopen via persistent caching.
-- **Laptop-Friendly:** Event-driven rendering (0 idle frames/sec), VA-API hardware video decoding, and low-priority background workers (`min(2, cores/4)`, Linux `SCHED_IDLE` / `nice +15`).
-- **Strictly Non-Destructive:** Original media files are never modified, moved, or deleted. Ratings, rejects, favorites, and rotations live in SQLite and export on demand (`.txt`, `.csv`, `.xmp`).
-- **Travel-First Metadata:** Local capture time paired with home time, Xiaomi 15 HEIC shifted-offset TIFF magic-byte EXIF fallback, filename/`mtime` timestamp fallbacks, and offline `City, CC` reverse geocoding.
+## Standout Features
 
-## Architecture
+- **Never touches your originals** — Ratings, favorites, rejects, rotations, and refocus marks live in a local SQLite database. Export selections as `.txt`, `.csv`, or `.xmp` sidecars whenever you're ready.
+- **Built for travel folders** — Shows local capture time alongside your home timezone, reverse-geocodes GPS coordinates offline (`City, Country`), and groups your gallery by day, week, month, year, or a pure continuous grid.
+- **Fast culling & comparison** — Navigate with arrow keys or `h j k l`, rate `1–5`, flag favorites (`Shift+F`), reject (`X`), mark out-of-focus shots for later refocusing (`U`), hold `Z` for a 1:1 focus loupe, and compare 2 to 4 photos side by side with synced zoom and pan (`C`).
+- **Hardware-accelerated HDR video** — Plays 4K 10-bit HEVC / HLG / Dolby Vision clips directly via GStreamer + VA-API DMA-BUF zero-copy on Linux, with accurate HDR-to-SDR tone-mapping and clean scrubbing.
+- **Stays quiet on laptops** — Event-driven rendering (no idle redraw loop), low-priority background thumbnailing, and instant folder reopen from persistent cache.
+- **Smart Export** — Filter by keepers, favorites, rejects, rating, rotated shots, refocus marks, or date range, then export paths (`.txt`), a spreadsheet (`.csv`), or Lightroom-compatible `.xmp` sidecars.
+- **Experimental Labs tools** — Optional toggles in Settings → Labs (including subdividing days by location and a debounced RGB overlay histogram at the bottom of the inspector).
 
-The workspace is split cleanly into two crates so UI API churn in pre-1.0 Rune never destabilizes the core engine:
+## Modes & Screenshots
 
-- **`crates/viewer-core`** (pure Rust, zero UI dependencies):
-  - `ingest`: Recursive scanner and content-addressed `MediaKey` (`file_size + BLAKE3(first 64 KiB || last 64 KiB)`).
-  - `metadata`: Xiaomi-resilient HEIF EXIF parser, QuickTime/ISO-BMFF video prober (HDR10/HLG/Dolby Vision), filename timestamp parser, `tzf-rs` DST-aware timezone resolver, and bundled `cities5000` KD-tree geocoder.
-  - `decode`: `libheif-rs` (HEIC/AVIF), `zune-jpeg`, `webp`, `image` (PNG/TIFF), `lcms2` Display P3 → sRGB transform, EXIF orientation, and two-stage `fast_image_resize` Catmull-Rom WebP thumbnailing.
-  - `video`: `ffmpeg-next` (VA-API first with structured WARN software fallback), `libplacebo` Vulkan HDR-to-SDR tone-mapping shim (`placebo_shim.c`) with perceptual CPU PQ/HLG fallback, and `cpal` audio sink.
-  - `cache`: Disk LRU thumbnail cache (`$XDG_CACHE_HOME/lumen/thumbs/`) and directional RAM LRU decoded-frame cache with explicit eviction.
-  - `store`: SQLite WAL database (`$XDG_DATA_HOME/lumen/library.sqlite`), 100-entry undo/redo ring buffer, atomic JSON settings/window-state persistence, and Smart Export engine.
-  - `logging`: Rolling JSONL structured logs (`$XDG_STATE_HOME/lumen/logs/lumen.jsonl`, 10 MB / daily, 5 retained) with required `event_code`, `file_path`, and `reason` fields.
-- **`crates/viewer-ui`** (`lumen` binary, pinned to `anomalyco/rune` rev `ed8d5b0e8735fcee7791ce223667159d1264e7cc`):
-  - Gallery View (pure continuous `Grid` or sectioned `Day`/`Week`/`Month`/`Year` grouping, quick filters, date range filter, selection & Compare Selection Mode, right-edge date scrubber).
-  - Pillarbox Viewer (full-height photo with zero bottom navigation bar, filmstrip, inspector, smart auto-collapse for aspect > `1.65` or video, temporary `i` overlay, direct wheel zoom/drag-pan, hold-`z` 1:1 loupe, video scrub bar).
-  - True Fullscreen (`f`) & Side-by-Side Compare Mode (`c`, 2-up / 2×2 for stills with synced zoom/pan/loupe).
-  - Modals: Settings (`Ctrl+,`), Keyboard Shortcuts (`?`), Smart Export (`e`), Date Filter (`Alt+d`).
+### Timeline Gallery & Pure Grid
+Group by day/week/month/year with location pills and a right-edge date scrubber, or switch to a continuous aspect-ratio grid.
 
-## Ubuntu 26.04 LTS / 24.04 LTS Setup
+![Gallery timeline view grouped by day](docs/screenshots/gallery.png)
+
+![Continuous aspect-ratio grid view](docs/screenshots/gallery-grid.png)
+
+### Photo Viewer & Non-Destructive Rotation
+Full-height image with filmstrip and inspector. Rotating turns smoothly and splits into a compact degree + reset pill so you can always revert in one click.
+
+![Viewer showing rotated photo with split 180 degree and reset button](docs/screenshots/pillarbox-rotated.png)
+
+### Video Playback
+Auto-collapsing chrome with play/pause, scrubbing, and mute controls.
+
+![Video viewer with playback controls and scrub bar](docs/screenshots/pillarbox-video.png)
+
+### Side-by-Side Compare (2-up & 2×2)
+Compare 2 to 4 still images with parallel full-resolution decoding and synced zoom, pan, and loupe.
+
+![2-up side-by-side compare mode](docs/screenshots/compare-2up.png)
+
+![2x2 grid compare mode](docs/screenshots/compare-2x2.png)
+
+### Export, Settings & Shortcuts
+
+![Smart Export dialog](docs/screenshots/export.png)
+
+![Settings dialog](docs/screenshots/settings.png)
+
+![Keyboard shortcuts overlay](docs/screenshots/shortcuts.png)
+
+## Install & Run
+
+### Option 1: Install the Ubuntu 26.04 `.deb`
+Download the latest `.deb` from GitHub Releases or Actions (or build it yourself below), then install:
+
+```bash
+sudo apt install ./lumen_<version>-1_amd64.deb
+lumen /path/to/your/photos
+```
+
+### Option 2: Build from source
+Install system dependencies on Ubuntu 26.04 / 24.04 LTS:
 
 ```bash
 ./scripts/install-deps-ubuntu.sh
 ```
 
-To rebuild the embedded GeoNames `cities5000` index (already committed at `crates/viewer-core/assets/cities5000.bin.gz`):
+Build and run:
 
 ```bash
-./scripts/build_geonames.py
-```
-
-## Build & Run
-
-```bash
-cargo build --release
+cargo build --release -p viewer-ui
 ./target/release/lumen /path/to/your/photos
 ```
 
-To build a native **Ubuntu 26.04 LTS** `.deb` package (using an official `ubuntu:26.04` Docker container so shared library SONAMEs match 26.04):
+To build a `.deb` package:
 
 ```bash
-./scripts/build-deb-ubuntu2604.sh
-sudo apt install ./dist/lumen_0.1.0-1_ubuntu26.04_amd64.deb
+./scripts/build-deb-ubuntu2604.sh   # outputs dist/lumen_<version>-1_amd64.deb
 ```
 
-Optional CLI flags:
-- `--log-level debug|info|warn|error` (also respects `RUST_LOG`).
-
-## Key Shortcuts
+## Keyboard Shortcuts
 
 | Key | Action |
-|---|---|
-| `Enter` / Click | Open in Pillarbox Viewer (or confirm Compare selection) |
-| `h j k l` / Arrows | Navigate grid / step prev & next |
-| `g` / `Home`, `G` / `End` | Jump to start / end of timeline |
-| `f` | Toggle True Fullscreen (returns to entry view) |
-| `Esc` | Dismiss modal → clear selection/compare → step back |
-| `q` | Step back (no-op in Gallery View) |
-| `Ctrl+Q` | Quit |
-| `i` | Toggle Filmstrip & Inspector (temporary overlay on wide/video/Compare) |
-| `Tab` / `Shift+Tab` | Cycle UI focus regions / Compare panes |
-| `c` | Gallery: Compare Select Mode · Viewer: Compare current + next still |
+| --- | --- |
+| `Enter` / Click | Open photo or video (or confirm Compare selection) |
+| `h j k l` / Arrows | Move through gallery / step previous & next |
+| `g` / `Home`, `G` / `End` | Jump to start / end |
+| `f` | Toggle fullscreen |
+| `i` | Toggle filmstrip & inspector |
+| `c` | Compare mode (select 2–4 in gallery, or current + next in viewer) |
 | `1`–`5` / `0` | Set / clear star rating |
-| `x` / `Shift+F` | Toggle Reject / Favorite (auto-advances in viewer under `Hide Rejected`) |
-| `r` / `Shift+R` | Non-destructive rotate 90° CW / CCW (DB-only) |
-| Hold `z` | 1:1 Focus Loupe at cursor (ignores repeats & `Ctrl+Z`) |
-| Scroll wheel / Double-click | Zoom directly over canvas / reset to fit |
-| `Space` / `m` / `Shift+←/→` | Video play/pause / mute / seek ±5 s (Gallery `Space`: toggle select) |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo culling mutation |
-| `Alt+0`, `Alt+1`–`5`, `Alt+x`, `Alt+f`, `Alt+d`, `Alt+g` | Clear filters, min rating, cycle reject filter, favorites, date range, toggle pure Grid / timeline grouping |
-| `e` / `Ctrl+,` / `?` | Smart Export / Settings / Shortcuts overlay |
+| `Shift+F` | Toggle Favorite |
+| `x` | Toggle Reject |
+| `u` | Mark out of focus (Refocus) |
+| `r` / `Shift+R` | Rotate 90° CW / CCW (non-destructive) |
+| Hold `z` | 1:1 focus loupe at cursor |
+| Scroll wheel / Double-click | Zoom / reset to fit |
+| `Space` / `m` / `Shift+←/→` | Video play/pause / mute / seek ±5 s (`Space` selects in gallery) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo culling change |
+| `e` | Smart Export |
+| `Ctrl+,` | Settings |
+| `?` | Searchable shortcuts overlay |
+| `Esc` / `q` | Dismiss modal / step back (`Ctrl+Q` quits) |
 
-## Testing & Headless Verification
+All main shortcuts can be rebound in **Settings**.
 
-```bash
-# Run core & Rune Runtime UI tests
-cargo test --workspace
+## Where Data Lives
 
-# Render headless PNG snapshots & inspect element trees (no display server needed)
-for scene in gallery gallery-grid pillarbox pillarbox-wide pillarbox-video compare-2up compare-2x2 fullscreen settings shortcuts export empty-filter; do
-  cargo run -p viewer-ui -- --scene "$scene" --size 1440x900 --scale 1 --settle \
-    --snap "test_output/${scene}.png" --tree "test_output/${scene}.json"
-done
-```
+Lumen stores nothing inside your photo folders (unless you explicitly ask Smart Export to write `.xmp` sidecars alongside originals):
 
-## XDG Paths
+- Database: `~/.local/share/lumen/library.sqlite`
+- Thumbnail cache: `~/.cache/lumen/thumbs/`
+- Settings: `~/.config/lumen/settings.json`
+- Window state & logs: `~/.local/state/lumen/`
 
-- Database: `$XDG_DATA_HOME/lumen/library.sqlite`
-- Thumbnails: `$XDG_CACHE_HOME/lumen/thumbs/<prefix>/<media_key>.webp`
-- Rolling JSONL logs: `$XDG_STATE_HOME/lumen/logs/lumen.jsonl`
-- Window state: `$XDG_STATE_HOME/lumen/window_state.json`
-- Settings: `$XDG_CONFIG_HOME/lumen/settings.json`
+## Development & Roadmap
+
+- Contributor playbook, build profiles, and UI snapshot commands: [`AGENTS.md`](AGENTS.md)
+- Planned focus/exposure overlays (Blinkies & Focus Peaking): [`docs/plan-blinkies-focus-peaking.md`](docs/plan-blinkies-focus-peaking.md)
+
+## License
+
+MIT
