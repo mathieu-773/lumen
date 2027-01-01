@@ -3,29 +3,28 @@
 Keep commands quiet and reuse cached builds so iterations stay fast and low-token.
 
 ## Quick Commands
-- **Tests (quiet):** `cargo test --workspace -q` (runs 10 `viewer-core` + 8 `viewer-ui` tests).
+- **Tests (quiet):** `cargo test --workspace -q`.
+  - Note: `patches/rune-media-surface` is not a workspace member, so `cargo test -p rune-media-surface` from root won't run its `spv_tests`.
 - **UI Visual Snapshot:** Enable the optional `tooling` feature (never shipped in release `.deb`):
   ```bash
   cargo run -q -p viewer-ui --features tooling -- --scene gallery-grid --size 1440x900 --scale 1 --settle --snap /tmp/out.png
   ```
-  Available scenes: `gallery`, `gallery-grid`, `pillarbox`, `pillarbox-wide`, `pillarbox-video`, `compare-2up`, `compare-2x2`, `fullscreen`, `settings`, `shortcuts`, `export`, `empty-filter`.
+  Available scenes: `gallery`, `gallery-grid`, `pillarbox`, `pillarbox-rotated`, `pillarbox-wide`, `pillarbox-video`, `compare-2up`, `compare-2x2`, `fullscreen`, `settings`, `shortcuts`, `export`, `empty-filter`.
   Add `--tree /tmp/tree.json` to inspect layout bounds without guessing.
-- **Ubuntu 26.04 `.deb` (quiet, cached builder):**
-  ```bash
-  ./scripts/build-deb-ubuntu2604.sh            # profile=dist (opt-level=z, thin LTO, xz -9)
-  ./scripts/build-deb-ubuntu2604.sh --no-smoke # skip clean apt install + ldd check when iterating
-  ./scripts/build-deb-ubuntu2604.sh --profile release  # opt-level=s local build
-  ```
-  Never run raw `docker run ubuntu:26.04 bash -c 'apt-get install ...'` loops; the script caches `lumen-builder:ubuntu26.04-<hash>`, logs verbose output to `dist/build-deb.log`, and prints only an ~8-line summary.
-- **Zero-token CI `.deb`:** Trigger `.github/workflows/build-deb.yml` via `workflow_dispatch` or push a `v*` tag.
+- **Ubuntu 26.04 `.deb`:**
+  - **Docker (clean, cached builder):** `./scripts/build-deb-ubuntu2604.sh` (`--no-smoke` skips clean apt install + `ldd` check; `--profile release` uses `opt-level=s`). Logs go to `dist/build-deb.log`.
+  - **Native on Ubuntu 26.04 (no Docker):** build `cargo build --profile dist -p viewer-ui` (outputs `target/dist/lumen`), then package with `dpkg-shlibdeps` and `dpkg-deb -Zxz -z9 --root-owner-group` matching `scripts/build-deb-ubuntu2604.sh`.
+  - **CI:** Trigger `.github/workflows/build-deb.yml` via `workflow_dispatch` or push a `v*` tag.
 
-## Build Profiles & Features
-- **Rune (`ed8d5b0e`):** `default-features = false` in root `Cargo.toml` — only required Linux runtime features are enabled (`full-runtime`, `direct-vulkan`, `uber-shaders`, `text-full`, `embedded-sans`, `virtual-list`, `retained-paint`, `partial-damage`, `native-file-dialog`, `x11`, `cpu-boot`). Keep the exact same git URL and `rev` across all Rune dependencies.
-- **SQLite:** Dynamically linked to system `libsqlite3.so.0` (no `bundled` feature).
-- **Profiles:**
-  - `dev`: `debug = "line-tables-only"`, only small hot media crates (`fast_image_resize`, `zune-jpeg`, `blake3`, `flate2`) at `opt-level = 2`.
-  - `release`: `opt-level = "s"`, thin LTO, `panic = "abort"`, `strip = true`.
-  - `dist`: `opt-level = "z"`, parallel thin LTO, `codegen-units = 16`, `panic = "abort"`, `strip = true`, with hot media crates (`viewer-core`, `fast_image_resize`, `zune-jpeg`, `blake3`) kept at `opt-level = 3`.
+## Build Profiles & Local Dev Tooling
+- **Source of truth:** See root `Cargo.toml` for exact Rune features (`default-features = false`, pinned rev `ed8d5b0e`), dynamic SQLite linking (no `bundled`), and `[profile.*]` settings. Keep the exact same git URL and `rev` across all Rune dependencies.
+- **Dev vs final builds:** On local dev machines, optional `+nightly` + Cranelift can be used for fast iteration (with dependencies kept on LLVM). Keep benchmarks, tests, and shipped `.deb` builds on `stable` + LLVM. Avoid switching `stable ↔ +nightly` inside the same `target/` directory (invalidates incremental cache); use `CARGO_TARGET_DIR` if comparing both.
+- **Disk cleanup:** `cargo-clean-all` cleans old `target/` directories.
+
+## Gotchas
+- **Video shader sentinel:** When editing `patches/rune-media-surface/src/native_surface/video.wgsl`, regenerate `surface_vulkan.spv` / `spv_table.rs` **and** update the lean BLAKE3 sentinel in `patches/rune-media-surface/src/native_surface/wgsl_gen.rs.inc` (otherwise lean builds miss the shader at runtime and render a blank video background).
+- **Isolated manual runs:** Pass temporary `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` when launching test instances so you don't overwrite the user's `last_folder` or library DB. Note that Lumen's scanner skips symlinks.
+- **Desktop elevation:** On interactive desktops where `sudo` needs a terminal password, `pkexec` can be used for `apt` / `dpkg -i`.
 
 ## Rune Gotchas (Pinned rev `ed8d5b0e`)
 - `Color::srgb` / `Color::srgba_u8` are non-`const`; keep helpers in `crates/viewer-ui/src/theme.rs`.
