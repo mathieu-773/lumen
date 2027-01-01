@@ -3059,6 +3059,7 @@ impl AppState {
     pub fn open_folder(&mut self, path: PathBuf) {
         self.stop_video_player();
         self.current_folder = Some(path.clone());
+        self.window_state.last_folder = Some(path.clone());
         self.rescanning_in_place = false;
         self.selected_keys.clear();
         self.compare_select_mode = false;
@@ -3327,12 +3328,16 @@ impl AppState {
     }
 
     pub fn persist_window_state(&self) {
+        let mut ws = self.window_state.clone();
+        if self.current_folder.is_some() {
+            ws.last_folder = self.current_folder.clone();
+        }
         if let Some(ref eng) = self.engine {
-            eng.send(CoreCommand::SaveWindowState(self.window_state.clone()));
+            eng.send(CoreCommand::SaveWindowState(ws));
         } else {
             let _ = viewer_core::store::settings::save_window_state(
                 &self.paths.window_state_path(),
-                &self.window_state,
+                &ws,
             );
         }
     }
